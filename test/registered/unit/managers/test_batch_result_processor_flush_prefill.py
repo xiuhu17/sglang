@@ -16,6 +16,7 @@ from sglang.srt.layers.logits_processor import (
     LogitsProcessorOutput,
     SamplingMaskStatus,
 )
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler_components.batch_result_processor import (
     SchedulerBatchResultProcessor,
@@ -86,6 +87,13 @@ def _batch():
     )
 
 
+def _decode_req(rid, max_new_tokens, to_finish=None):
+    req = _req(rid, max_new_tokens)
+    req.output_ids = [7]
+    req.to_finish = to_finish
+    return req
+
+
 def _processor_kwargs(**kwargs):
     """The processor's required fields, None but for ``kwargs``."""
     fixed = dict.fromkeys(
@@ -114,9 +122,9 @@ def _result(batch):
     )
 
 
-def _run(cls, *, hisparse=False, auxiliary=False):
-    """One prefill result through ``cls``; returns the log of KV calls, free group
-    and send."""
+def _run(cls, *, hisparse=False, decode_reqs=None, auxiliary=False):
+    """One prefill result (or a decode step over ``decode_reqs``) through ``cls``;
+    returns the log of KV calls, free group, auxiliary output and send."""
     log = []
     allocator = Mock()
     allocator.free_group_begin.side_effect = lambda: log.append("free_group_begin")
@@ -141,8 +149,15 @@ def _run(cls, *, hisparse=False, auxiliary=False):
             tree_cache=Mock(), hisparse_coordinator=hisparse_coordinator
         ),
         output_streamer=streamer,
+        beam_coordinator=Mock(),
+        metrics_reporter=Mock(num_generated_tokens=0, forward_ct_decode=0),
     )
-    batch = _batch()
+    if decode_reqs is None:
+        batch = _batch()
+    else:
+        batch = ScheduleBatch(
+            reqs=decode_reqs, spec_algorithm=SpeculativeAlgorithm.NONE
+        )
     result = _result(batch)
     if auxiliary:
         result.auxiliary_host_output = Mock()
@@ -163,8 +178,12 @@ def _run(cls, *, hisparse=False, auxiliary=False):
             lambda req, tree: log.append(("checkpoint", req.rid)),
         ),
         patch(f"{BRP}.get_memory", lambda: memory),
+        patch.object(cls, "_mamba_prefix_cache_update"),
     ):
-        cls(**kwargs).process_batch_result_prefill(batch, result)
+        if decode_reqs is None:
+            cls(**kwargs).process_batch_result_prefill(batch, result)
+        else:
+            cls(**kwargs).process_batch_result_decode(batch, result)
     return log
 
 
@@ -189,6 +208,29 @@ class TestFlushPrefill(CustomTestCase):
     def test_override_sends_before_the_kv_calls(self):
         log = _run(_StreamFirst)
         self.assertEqual(log, ["free_group_begin", SEND, *KV_CALLS, "free_group_end"])
+
+    def test_decode_sends_before_the_finished_release(self):
+        reqs = [_decode_req("r0", 2), _decode_req("r1", 8)]
+        self.assertEqual(
+            _run(SchedulerBatchResultProcessor, decode_reqs=reqs),
+            ["free_group_begin", SEND, ("release", "r0", True), "free_group_end"],
+        )
+
+    def test_decode_keeps_release_first_where_the_send_depends_on_it(self):
+        # An abort leaves finished_len to the send; a consumer defers only released requests.
+        for to_finish, auxiliary in ((FINISH_ABORT(), False), (None, True)):
+            with self.subTest(auxiliary=auxiliary):
+                log = _run(
+                    SchedulerBatchResultProcessor,
+                    decode_reqs=[_decode_req("r0", 2, to_finish)],
+                    auxiliary=auxiliary,
+                )
+                self.assertEqual(
+                    log,
+                    ["free_group_begin", ("release", "r0", True)]
+                    + ["consume"] * auxiliary
+                    + [SEND, "free_group_end"],
+                )
 
     def test_hisparse_calls_are_queued_in_row_order(self):
         # The order the loop used to run them in, each release_request just before
