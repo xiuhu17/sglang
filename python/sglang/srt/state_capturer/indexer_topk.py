@@ -28,6 +28,7 @@ from sglang.srt.runtime_context import (
     is_scheduler_io_rank,
     max_prefill_buffer_tokens,
 )
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.base import _GB, BaseHostCache, BaseTopkCapturer
 from sglang.srt.state_capturer.indexer_topk_codec import (
     ZSTD,
@@ -574,6 +575,8 @@ def set_global_indexer_capturer(capturer: Optional[IndexerTopkCapturer]):
 
 
 def destroy_global_indexer_capturer():
+    # Its in-flight outputs will never be finalized.
+    hicache_carry.reset()
     if (capturer := get_resources().indexer_capturer) is not None:
         capturer.destroy()
     get_resources().indexer_capturer = None
