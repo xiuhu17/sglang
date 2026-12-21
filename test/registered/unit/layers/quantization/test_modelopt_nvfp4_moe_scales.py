@@ -22,6 +22,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
+import os
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -46,9 +47,12 @@ from sglang.srt.layers.moe.moe_runner.flashinfer_trtllm import (
 
 # isort: on
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
+from sglang.srt.layers.moe.moe_runner import flashinfer_cutedsl
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.flashinfer_cutedsl import (
     _use_cutedsl_moe_swap_ab,
+    ensure_cutedsl_wrapper,
+    refresh_cutedsl_standard_scales_for_weight_update,
     use_cutedsl_moe_swap_ab,
 )
 from sglang.srt.layers.moe.utils import MoeA2ABackend, MoeRunnerBackend
@@ -598,6 +602,113 @@ def _generate_fp4_moe_weights(
 
 def _byte_sum(t: torch.Tensor) -> int:
     return t.view(torch.uint8).to(torch.int64).sum().item()
+
+
+class TestCutedslPerTokenActivationScales(CustomTestCase):
+    """The scales the CuTe DSL standard path hands FlashInfer's two activation quantizers.
+
+    Per-token W4A4 quantizes the GEMM1 input before the experts and the GEMM2
+    input between the GEMMs; FlashInfer's per-token quantizer takes
+    1 / (6 * e4m3_max) as the global scale of both.
+    """
+
+    W13_SCALE_2 = torch.tensor([[0.02, 0.02], [0.03, 0.03]])
+    W2_SCALE_2 = torch.tensor([0.04, 0.05])
+    NO_FOUR_OVER_SIX = {"FLASHINFER_NVFP4_4OVER6": "0"}
+    FOUR_OVER_SIX_256 = {
+        "FLASHINFER_NVFP4_4OVER6": "1",
+        "FLASHINFER_NVFP4_4OVER6_E4M3_USE_256": "1",
+    }
+
+    def _layer(self, *, per_token, input_scale_quant):
+        return SimpleNamespace(
+            quant_config=SimpleNamespace(use_per_token_activation=per_token),
+            moe_runner_config=MoeRunnerConfig(top_k=2, params_dtype=torch.bfloat16),
+            num_experts=2,
+            num_local_experts=2,
+            moe_ep_rank=0,
+            top_k=2,
+            hidden_size=32,
+            intermediate_size_per_partition=32,
+            w13_weight=torch.zeros(2, 64, 16, dtype=torch.uint8),
+            w13_input_scale_quant=torch.full((2,), input_scale_quant),
+            w2_input_scale_quant=torch.full((2,), input_scale_quant),
+            w13_weight_scale_2=self.W13_SCALE_2,
+            w2_weight_scale_2=self.W2_SCALE_2,
+            g1_alphas=self.W13_SCALE_2[:, 0] / input_scale_quant,
+            g2_alphas=self.W2_SCALE_2 / input_scale_quant,
+            _cutedsl_wrapper=None,
+        )
+
+    def _first_forward_then_reload(self, layer, *, env, w4a16=False):
+        """The scales after the lazy wrapper init, then after a weight reload refreshed them in place."""
+        environ = {"SGLANG_FLASHINFER_CUTEDSL_NVFP4_W4A16": "1" if w4a16 else "0"}
+        with (
+            mock.patch.dict(os.environ, environ | env),
+            mock.patch(
+                "flashinfer.CuteDslMoEWrapper",
+                side_effect=lambda **kwargs: SimpleNamespace(
+                    quant_mode=kwargs["quant_mode"]
+                ),
+            ),
+            mock.patch.object(
+                flashinfer_cutedsl, "cuda_graph_fully_disabled", return_value=True
+            ),
+            mock.patch.object(
+                flashinfer_cutedsl,
+                "get_parallel",
+                return_value=SimpleNamespace(num_dp_ranks=1),
+            ),
+            mock.patch.object(
+                flashinfer_cutedsl, "cutedsl_moe_max_num_tokens", return_value=16
+            ),
+        ):
+            ensure_cutedsl_wrapper(layer)
+            first = [
+                scale.clone()
+                for scale in (*layer._cutedsl_scales, layer._cutedsl_input_scale)
+            ]
+            for scale in (*layer._cutedsl_scales, layer._cutedsl_input_scale):
+                scale.zero_()
+            refresh_cutedsl_standard_scales_for_weight_update(layer)
+            reloaded = [*layer._cutedsl_scales, layer._cutedsl_input_scale]
+        for before, after in zip(first, reloaded):
+            self.assertTrue(torch.equal(before, after))
+        return first
+
+    def test_per_token_w4a4_scales_both_gemm_inputs_by_the_per_token_global_scale(
+        self,
+    ):
+        for env, e4m3_max in (
+            (self.NO_FOUR_OVER_SIX, 448.0),
+            (self.FOUR_OVER_SIX_256, 256.0),
+        ):
+            with self.subTest(e4m3_max=e4m3_max):
+                # Per-token loading replaces the checkpoint's input scales by ones.
+                layer = self._layer(per_token=True, input_scale_quant=1.0)
+                w1_alpha, fc2_input_scale, w2_alpha, input_scale = (
+                    self._first_forward_then_reload(layer, env=env)
+                )
+                expected = torch.tensor([1.0 / (6.0 * e4m3_max)])
+                self.assertTrue(torch.equal(input_scale, expected))
+                self.assertTrue(torch.equal(fc2_input_scale, expected))
+                # The per-token scale carries the row magnitude: alphas are the weight scales alone.
+                self.assertTrue(torch.equal(w1_alpha, self.W13_SCALE_2[:, 0]))
+                self.assertTrue(torch.equal(w2_alpha, self.W2_SCALE_2))
+
+    def test_static_w4a4_and_w4a16_keep_the_checkpoint_input_scales(self):
+        for per_token, w4a16 in ((False, False), (True, True), (False, True)):
+            with self.subTest(per_token=per_token, w4a16=w4a16):
+                layer = self._layer(per_token=per_token, input_scale_quant=2.0)
+                w1_alpha, fc2_input_scale, w2_alpha, input_scale = (
+                    self._first_forward_then_reload(
+                        layer, w4a16=w4a16, env=self.FOUR_OVER_SIX_256
+                    )
+                )
+                self.assertTrue(torch.equal(input_scale, torch.tensor([2.0])))
+                self.assertTrue(torch.equal(fc2_input_scale, torch.tensor([2.0])))
+                self.assertTrue(torch.equal(w1_alpha, self.W13_SCALE_2[:, 0] / 2.0))
+                self.assertTrue(torch.equal(w2_alpha, self.W2_SCALE_2 / 2.0))
 
 
 class TestTrtllmNvfp4HiddenAlignment(CustomTestCase):

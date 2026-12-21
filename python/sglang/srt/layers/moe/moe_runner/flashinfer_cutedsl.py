@@ -230,6 +230,13 @@ def _cutedsl_wrapper_activation_type(activation: str, activation_type_cls: Any) 
 
 
 def _make_per_token_global_scale(input_tensor: torch.Tensor) -> torch.Tensor:
+    """The global scale FlashInfer's per-token NVFP4 quantizer takes: 1 / (6 * e4m3_max).
+
+    Both GEMM inputs need it. The block scales are E4M3 values up to e4m3_max
+    only under this scale, and the 4over6 candidate error assumes it. The
+    alphas keep the scale they were resolved with: the per-token scale the
+    quantizer returns carries each row's magnitude.
+    """
     from flashinfer.quantization.nvfp4_quantization_utils import (
         current_nvfp4_4over6_config,
         make_nvfp4_global_scale,
@@ -253,6 +260,7 @@ def refresh_cutedsl_standard_scales_for_weight_update(
         and layer._cutedsl_wrapper.quant_mode == "w4a4"
     ):
         used_input_scale = _make_per_token_global_scale(used_input_scale)
+        fc2_input_scale = _make_per_token_global_scale(fc2_input_scale)
 
     new_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     current_scales = layer._cutedsl_scales
@@ -375,6 +383,7 @@ def ensure_cutedsl_wrapper(layer: torch.nn.Module) -> None:
         )
         if layer.quant_config.use_per_token_activation and quant_mode == "w4a4":
             used_input_scale = _make_per_token_global_scale(used_input_scale)
+            fc2_input_scale = _make_per_token_global_scale(fc2_input_scale)
     layer._cutedsl_scales = (w1_alpha, fc2_input_scale, w2_alpha)
     layer._cutedsl_input_scale = used_input_scale
 
