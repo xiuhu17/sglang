@@ -4817,7 +4817,11 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
         validation_hook.check_routed_experts_forcing_server_args(args)
 
     def test_supported_options_start(self):
-        for runner in ("flashinfer_cutlass", "flashinfer_trtllm_routed"):
+        for runner in (
+            "flashinfer_cutlass",
+            "flashinfer_cutedsl",
+            "flashinfer_trtllm_routed",
+        ):
             self._check(moe_runner_backend=runner)
         self._check(tp_size=2, ep_size=2)
         # With attention TP 1, an all-to-all backend still routes whole batches.

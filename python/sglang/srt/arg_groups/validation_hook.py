@@ -216,6 +216,7 @@ def validate_rust_server_unsupported_args(server_args: Any) -> None:
 _ROUTED_EXPERTS_FORCING_MOE_RUNNERS = (
     "triton",
     "flashinfer_cutlass",
+    "flashinfer_cutedsl",
     "flashinfer_trtllm_routed",
 )
 
