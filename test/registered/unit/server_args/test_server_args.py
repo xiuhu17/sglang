@@ -4826,6 +4826,8 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
         self._check(tp_size=2, ep_size=2)
         # With attention TP 1, an all-to-all backend still routes whole batches.
         self._check(moe_a2a_backend="deepep")
+        self._check(speculative_algorithm="DSPARK")
+        self._check(enable_hierarchical_cache=True)
         self._check(enable_routed_experts_forcing=False, dp_size=2)
 
     def test_conflicts_are_refused(self):
@@ -4845,7 +4847,10 @@ class TestRoutedExpertsForcingArgs(CustomTestCase):
             ("pipeline parallelism", {"pp_size": 2}),
             ("context parallelism", {"tp_size": 2, "attn_cp_size": 2}),
             ("decode context parallelism", {"dcp_size": 2}),
-            ("speculative decoding", {"speculative_algorithm": "EAGLE"}),
+            (
+                "speculative decoding other than DSpark",
+                {"speculative_algorithm": "EAGLE"},
+            ),
             ("batch overlap", {"enable_single_batch_overlap": True}),
             ("PD disaggregation", {"disaggregation_mode": "prefill"}),
             ("true-on-policy contract", {"true_on_policy_contract": "fsdp"}),

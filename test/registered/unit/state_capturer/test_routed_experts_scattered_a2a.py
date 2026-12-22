@@ -432,6 +432,16 @@ class TestOutputRankHostCache(CustomTestCase):
         self.assertIsNone(self._run_forward(other_rank, topk))
         self.assertTrue(torch.equal(self._read(other_rank), topk[1:4]))
 
+    def test_device_buffer_holds_a_speculative_verify(self):
+        """A verify forwards every draft token of every running request, which
+        can be more rows than a prefill chunk."""
+        self.assertEqual(self._capturer(attn_tp_rank=0).device_cache.buffer.shape[0], 8)
+        with mock.patch.object(
+            re_mod, "max_speculative_num_draft_tokens", return_value=5
+        ):
+            capturer = self._capturer(attn_tp_rank=0)
+        self.assertEqual(capturer.device_cache.buffer.shape[0], 4 * 5)
+
     def test_scattered_other_rank_only_joins_the_all_gather(self):
         """Under DeepEP every rank must join each layer's all-gather, or the
         output rank hangs; the other ranks still keep no rows."""

@@ -27,6 +27,7 @@ from sglang.srt.runtime_context import (
     get_resources,
     get_schedule,
     is_scheduler_io_rank,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
@@ -125,11 +126,13 @@ class RoutedExpertsCapturer(BaseTopkCapturer):
         # Scale by num_dp_ranks so the buffer covers the full DP-concatenated batch.
         # _get_local_slice indexes into [attention_dp_rank * cuda_graph_batch, ...)
         # and otherwise overflows on dp_rank > 0 when max_running_requests >
-        # chunked_prefill_size.
-        # FIXME: spec decoding's num_verify_tokens is still not accounted for.
+        # chunked_prefill_size. A speculative verify forwards every draft token of
+        # every running request.
         max_batch_size = max(
             get_schedule().chunked_prefill_size * get_parallel().num_dp_ranks,
-            max_running_requests * get_parallel().num_dp_ranks,
+            max_running_requests
+            * (max_speculative_num_draft_tokens() or 1)
+            * get_parallel().num_dp_ranks,
         )
 
         keeps_rows = (
