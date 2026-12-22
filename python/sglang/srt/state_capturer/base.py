@@ -102,6 +102,15 @@ class BaseHostCache:
     def on_flush_cache(self) -> None:
         pass
 
+    # Whether ``carry_rows`` takes host memory, which HiCache's host pool then leaves.
+    carry_in_host_memory = True
+
+    def carry_rows(self, num_rows: int) -> torch.Tensor:
+        """Zeroed rows for HiCache's copy of this cache's rows, indexed by host slot."""
+        return torch.zeros(
+            (num_rows, self.num_layers, self.topk_size), dtype=self.buffer.dtype
+        )
+
     def get_buffer_size_bytes(self):
         return get_tensor_size_bytes(self.buffer)
 

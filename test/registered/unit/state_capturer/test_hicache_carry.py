@@ -2,7 +2,9 @@
 
 import contextlib
 import gc
+import os
 import random
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -10,7 +12,7 @@ from unittest import mock
 import torch
 
 from sglang.srt.state_capturer import hicache_carry
-from sglang.srt.state_capturer.base import TopkCaptureOutput
+from sglang.srt.state_capturer.base import BaseHostCache, TopkCaptureOutput
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -21,13 +23,14 @@ LAYERS, TOPK, DEVICE_ROWS, HOST_ROWS = 3, 4, 512, 1024
 _HICACHE_TREE = SimpleNamespace(cache_controller=object())
 
 
+class _HostCache(BaseHostCache):
+    def __init__(self, name):
+        self.buffer = torch.zeros((DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32)
+        self.num_layers, self.topk_size, self.name = LAYERS, TOPK, name
+
+
 def _capturer(name="routed_experts"):
-    buffer = torch.zeros((DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32)
-    return SimpleNamespace(
-        host_cache=SimpleNamespace(
-            buffer=buffer, num_layers=LAYERS, topk_size=TOPK, name=name
-        )
-    )
+    return SimpleNamespace(host_cache=_HostCache(name))
 
 
 def _rows(n, seed):
@@ -469,6 +472,37 @@ class TestHostMemory(_CarryTestCase):
             with self.assertRaisesRegex(ValueError, "routing carry needs"):
                 hicache_carry.allocate(HOST_ROWS)
         self.assertFalse(hasattr(self.experts, "_hicache_carry"))
+
+    def test_a_cache_on_disk_carries_its_rows_on_disk(self):
+        """The indexer cache is a sparse file because a row per device slot does not
+        fit host memory; neither does a row per host slot."""
+        from sglang.srt.state_capturer.indexer_topk import NvmeMmapHostCache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = NvmeMmapHostCache(DEVICE_ROWS, LAYERS, TOPK, "test", cache_dir=tmp)
+            self.addCleanup(cache.destroy)
+            self.indexer.host_cache = cache
+            self.assertEqual(
+                hicache_carry.host_bytes_per_token(), self.PER_TOKEN - LAYERS * TOPK * 4
+            )
+            hicache_carry.allocate(HOST_ROWS)
+            self.assertEqual(
+                sorted(os.path.getsize(os.path.join(tmp, f)) for f in os.listdir(tmp)),
+                [DEVICE_ROWS * LAYERS * TOPK * 4, HOST_ROWS * LAYERS * TOPK * 4],
+            )
+
+            rows, device, host = _rows(40, seed=3), _slots((8, 48)), _slots((600, 640))
+            self._write(device, rows)
+            hicache_carry.backup(device, host, HOST_ROWS)
+            cache.evict_page_cache()
+            self._write(device, _rows(40, seed=4))
+            loaded = _slots((100, 140))
+            hicache_carry.load(host, loaded)
+            for capturer in (self.experts, self.indexer):
+                self.assertTrue(torch.equal(capturer.host_cache.buffer[loaded], rows))
+
+            cache.destroy()
+            self.assertEqual(os.listdir(tmp), [])
 
     def test_auto_sizing_counts_the_store_with_the_kv_it_follows(self):
         from sglang.srt.mem_cache import hicache_auto_size

@@ -82,6 +82,8 @@ _BOOKKEEPING_BYTES_PER_SLOT = 1 + 8
 
 def _row_bytes(capturer: BaseTopkCapturer) -> int:
     cache = capturer.host_cache
+    if not cache.carry_in_host_memory:
+        return _BOOKKEEPING_BYTES_PER_SLOT
     return (
         cache.num_layers * cache.topk_size * cache.buffer.element_size()
         + _BOOKKEEPING_BYTES_PER_SLOT
@@ -126,10 +128,8 @@ class _Carry:
     """Host-slot-indexed copy of one capturer's rows, plus which rows are valid."""
 
     def __init__(self, capturer: BaseTopkCapturer, host_size: int):
-        cache = capturer.host_cache
-        self.store = torch.zeros(
-            (host_size, cache.num_layers, cache.topk_size), dtype=cache.buffer.dtype
-        )
+        self._cache = capturer.host_cache
+        self.store = self._cache.carry_rows(host_size)
         # Distinguishes a backed-up all-zero row from one that was never backed up.
         self.valid = torch.zeros(host_size, dtype=torch.bool)
         # Nonzero: the deferral whose capture this host row still waits for.
@@ -139,7 +139,7 @@ class _Carry:
         if self.store.shape[0] >= host_size:
             return
         old = self.store.shape[0]
-        store = torch.zeros((host_size, *self.store.shape[1:]), dtype=self.store.dtype)
+        store = self._cache.carry_rows(host_size)
         store[:old].copy_(self.store)
         valid = torch.zeros(host_size, dtype=torch.bool)
         valid[:old].copy_(self.valid)

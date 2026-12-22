@@ -140,6 +140,8 @@ class NvmeMmapHostCache(BaseHostCache):
         self.topk_size = topk_size
         self.name = name
         self._destroyed = False
+        # The caches of ``carry_rows``, which follow this one's evictions and flushes.
+        self._carries: list[NvmeMmapHostCache] = []
         self._held_dir: Optional[str] = None
         self._num_held_files = 0
         self._num_held_rows = 0
@@ -223,6 +225,23 @@ class NvmeMmapHostCache(BaseHostCache):
                 ),
             )
 
+    # HiCache's host pool holds more slots than the device pool, and this cache
+    # is on disk because a row per device slot does not fit host memory.
+    carry_in_host_memory = False
+
+    def carry_rows(self, num_rows: int) -> torch.Tensor:
+        carry = NvmeMmapHostCache(
+            num_rows,
+            self.num_layers,
+            self.topk_size,
+            f"{self.name}_hicache",
+            dtype=self.buffer.dtype,
+            cache_dir=str(self._path.parent),
+            evict_interval_bytes=self._evict_interval_bytes,
+        )
+        self._carries.append(carry)
+        return carry.buffer
+
     def write_rows(self, out_cache_loc: torch.Tensor, topk: torch.Tensor) -> None:
         if self.buffer is None or out_cache_loc.numel() == 0:
             return
@@ -291,6 +310,9 @@ class NvmeMmapHostCache(BaseHostCache):
 
     def evict_page_cache(self) -> None:
         self._written_bytes_since_evict = 0
+        # HiCache copies rows to and from them only as this cache takes rows.
+        for carry in self._carries:
+            carry.evict_page_cache()
         if self._fd < 0 or self._mm is None or self._nbytes <= 0:
             return
         started = time.monotonic()
@@ -302,6 +324,9 @@ class NvmeMmapHostCache(BaseHostCache):
 
     def on_flush_cache(self) -> None:
         self._written_bytes_since_evict = 0
+        # A flush drops the host KV their rows went with.
+        for carry in self._carries:
+            carry.on_flush_cache()
         if self._fd < 0 or self._mm is None or self._nbytes <= 0:
             return
         _punch_hole_keep_size(self._fd, self._nbytes)
@@ -314,6 +339,8 @@ class NvmeMmapHostCache(BaseHostCache):
             return
         self._destroyed = True
         self.buffer = None
+        for carry in self._carries:
+            carry.destroy()
         if self._held_dir is not None:
             shutil.rmtree(self._held_dir, ignore_errors=True)
         try:
