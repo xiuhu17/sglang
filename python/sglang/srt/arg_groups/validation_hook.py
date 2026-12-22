@@ -248,8 +248,13 @@ def check_routed_experts_forcing_server_args(server_args: Any) -> None:
         conflicts.append("context parallelism")
     if cfg.dcp_size > 1:
         conflicts.append("decode context parallelism")
-    if cfg.speculative_algorithm is not None:
-        conflicts.append("speculative decoding")
+    if (
+        cfg.speculative_algorithm is not None
+        and str(cfg.speculative_algorithm).upper() != "DSPARK"
+    ):
+        # DSpark drafts a chain and verifies it in place, so a token's routes stay in
+        # the KV slot that computed them; a tree draft moves the accepted KV.
+        conflicts.append("speculative decoding other than DSpark")
     if cfg.enable_two_batch_overlap or cfg.enable_single_batch_overlap:
         conflicts.append("two- or single-batch overlap")
     if cfg.disaggregation_mode != "null":
