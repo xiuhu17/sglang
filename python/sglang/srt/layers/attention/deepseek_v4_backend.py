@@ -1361,8 +1361,12 @@ class DeepseekV4AttnBackend(
         self.encoder_row_floor = None
         self.device = torch.device(model_runner.device)
         self.max_context_len = model_runner.model_config.context_len
+        # Capture and forcing of the index top-k are the target's: a draft runner
+        # has no slots, so its layers neither write the capturer nor read held rows.
         index_source_layers = (
-            getattr(
+            ()
+            if model_runner.is_draft_worker
+            else getattr(
                 model_runner.model_config.hf_text_config, "index_source_layer_ids", None
             )
             or ()
