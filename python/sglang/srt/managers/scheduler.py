@@ -6358,6 +6358,7 @@ class Scheduler(
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
+            hicache_carry.on_flush_cache()
             self.grammar_manager.clear()
             self.metrics_reporter.reset_metrics()
 
