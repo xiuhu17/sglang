@@ -323,6 +323,7 @@ class TestOutputRankHostCache(CustomTestCase):
         stage_start_layer=0,
         stage_end_layer=None,
         forcing=False,
+        draft_tokens=None,
     ):
         if stage_end_layer is None:
             stage_end_layer = self.NUM_LAYERS
@@ -347,6 +348,9 @@ class TestOutputRankHostCache(CustomTestCase):
                 re_mod, "get_moe_a2a_backend", return_value=MoeA2ABackend(backend)
             ),
             mock.patch.object(re_mod, "is_dp_attention_enabled", return_value=True),
+            mock.patch.object(
+                re_mod, "max_speculative_num_draft_tokens", return_value=draft_tokens
+            ),
             mock.patch.object(
                 re_mod,
                 "get_exec",
@@ -436,10 +440,7 @@ class TestOutputRankHostCache(CustomTestCase):
         """A verify forwards every draft token of every running request, which
         can be more rows than a prefill chunk."""
         self.assertEqual(self._capturer(attn_tp_rank=0).device_cache.buffer.shape[0], 8)
-        with mock.patch.object(
-            re_mod, "max_speculative_num_draft_tokens", return_value=5
-        ):
-            capturer = self._capturer(attn_tp_rank=0)
+        capturer = self._capturer(attn_tp_rank=0, draft_tokens=5)
         self.assertEqual(capturer.device_cache.buffer.shape[0], 4 * 5)
 
     def test_scattered_other_rank_only_joins_the_all_gather(self):
