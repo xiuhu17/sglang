@@ -24,9 +24,9 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_resources,
     get_schedule,
-    get_spec,
     is_scheduler_io_rank,
     max_prefill_buffer_tokens,
+    max_speculative_num_draft_tokens,
 )
 from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.base import _GB, BaseHostCache, BaseTopkCapturer
@@ -421,7 +421,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             == ZSTD
         )
 
-        draft_tokens = get_spec().speculative_num_draft_tokens or 1
+        draft_tokens = max_speculative_num_draft_tokens() or 1
         chunked = get_schedule().chunked_prefill_size or 0
         max_batch_size = max(
             max_prefill_buffer_tokens(),

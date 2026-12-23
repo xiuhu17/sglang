@@ -139,6 +139,11 @@ class _Carry:
         if self.store.shape[0] >= host_size:
             return
         old = self.store.shape[0]
+        if not self._cache.carry_in_host_memory:
+            # Sized once, when HiCache starts: a copy would fill the holes of its file.
+            raise RuntimeError(
+                f"{self._cache.name} HiCache carry holds {old} host slots, not {host_size}"
+            )
         store = self._cache.carry_rows(host_size)
         store[:old].copy_(self.store)
         valid = torch.zeros(host_size, dtype=torch.bool)
