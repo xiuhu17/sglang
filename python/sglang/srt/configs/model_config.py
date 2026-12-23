@@ -742,6 +742,7 @@ class ModelConfig:
         speculative_algorithm: Optional[str] = None,
         is_draft_quantization_explicit: bool = False,
         uocr_v2_default_context_len: int = FALLBACK_CONTEXT_LENGTH,
+        draft_reads_checkpoint: bool = False,
     ) -> None:
         # Parse args
         self.model_path = model_path
@@ -921,6 +922,8 @@ class ModelConfig:
             if (
                 not envs.SGLANG_DSV4_FP4_EXPERTS.is_set()
                 or envs.SGLANG_DSV4_FP4_DEQUANT.is_set()
+                # The env then names the layout of the target's update.
+                or draft_reads_checkpoint
             ):
                 from sglang.srt.configs.deepseek_v4 import try_detect_fp4_experts
 
@@ -1132,6 +1135,21 @@ class ModelConfig:
             if is_draft_model
             else cfg.decrypted_config_file
         )
+        model_override_args = cfg.json_model_override_args
+        # A target on placeholders waits for a weight update, whose layout its
+        # quantization settings name; a draft that reads its checkpoint takes its
+        # layout from that checkpoint.
+        draft_reads_checkpoint = (
+            is_draft_model
+            and cfg.load_format == "dummy"
+            and cfg.speculative_draft_load_format not in (None, "dummy")
+        )
+        if draft_reads_checkpoint:
+            overrides = json.loads(model_override_args)
+            overrides.pop("quantization_config", None)
+            model_override_args = json.dumps(overrides)
+            if not cfg._speculative_draft_quantization_explicitly_set:
+                quantization = None
         return ModelConfig(
             model_path=model_path or cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
@@ -1139,7 +1157,7 @@ class ModelConfig:
             context_length=(
                 context_length if context_length is not None else cfg.context_length
             ),
-            model_override_args=cfg.json_model_override_args,
+            model_override_args=model_override_args,
             is_embedding=cfg.is_embedding,
             enable_multimodal=cfg.enable_multimodal,
             dtype=cfg.dtype,
@@ -1162,6 +1180,7 @@ class ModelConfig:
             uocr_v2_default_context_len=UocrDocumentConfig.from_args(
                 cfg
             ).default_context_length(),
+            draft_reads_checkpoint=draft_reads_checkpoint,
             **kwargs,
         )
 
