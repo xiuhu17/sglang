@@ -56,10 +56,12 @@ class _Totals:
             point[1] += 1
             self._num_calls += 1
             if self._reporter is None:
-                self._reporter = threading.Thread(
+                reporter = threading.Thread(
                     target=self._report, name="rl-overhead-timing", daemon=True
                 )
-                self._reporter.start()
+                # Left unset if the start raises, so that the next call tries again.
+                reporter.start()
+                self._reporter = reporter
 
     def line(self) -> str | None:
         """The log line of the totals, or None if they are as last logged."""
@@ -103,7 +105,11 @@ def timed(name: _Name) -> Callable[[_F], _F]:
                 return fn(*args, **kwargs)
             finally:
                 secs = time.perf_counter() - started
-                _TOTALS.add(name if isinstance(name, str) else name(args[0]), secs)
+                try:
+                    _TOTALS.add(name if isinstance(name, str) else name(args[0]), secs)
+                except Exception:
+                    # A timer must not replace what the call it times returns or raises.
+                    logger.exception("An RL overhead timer failed")
 
         return wrapper
 
