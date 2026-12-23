@@ -53,6 +53,7 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
     get_global_routed_experts_forcing,
 )
+from sglang.srt.utils.rl_overhead_timing import timed
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -198,6 +199,7 @@ class SchedulerBatchResultProcessor:
         if use_free_group:
             self.token_to_kv_pool_allocator.free_group_end()
 
+    @timed("result.collect_routed_experts")
     def _maybe_collect_routed_experts(self, req: Req):
         """Collect routed experts for a finished request.
 
@@ -251,6 +253,7 @@ class SchedulerBatchResultProcessor:
         if forcing is not None and not isinstance(req.finished_reason, FINISH_ABORT):
             forcing.commit_on_finish(req)
 
+    @timed("result.collect_indexer_topk")
     def _maybe_collect_indexer_topk(self, req: Req):
         capturer = get_global_indexer_capturer()
         if capturer is None:

@@ -74,6 +74,7 @@ from sglang.srt.utils import (
 from sglang.srt.utils.common import TypeBasedDispatcher
 from sglang.srt.utils.network import get_zmq_socket
 from sglang.srt.utils.patch_tokenizer import decode_without_hf_kwargs
+from sglang.srt.utils.rl_overhead_timing import time_method, timed
 from sglang.srt.utils.watchdog import Watchdog
 
 logger = logging.getLogger(__name__)
@@ -158,6 +159,12 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
     def init_routed_experts_encoder(self):
         self.routed_experts_encoder = RoutedExpertsEncoder(
             get_exec().features.routed_experts_encoding
+        )
+        # The codec imports nothing of the server, so it is timed from here.
+        time_method(
+            self.routed_experts_encoder,
+            "encode_per_request",
+            "detok.encode_routed_experts",
         )
 
     def init_request_dispatcher(self):
@@ -413,6 +420,7 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
                     ipcs[i] = ipc
         return ipcs
 
+    @timed("detok.handle_batch")
     def handle_batch_token_id_out(self, recv_obj: BatchTokenIDOutput):
         maybe_perturb_batch_token_id_out(recv_obj)
         states = self._update_detokenize_states(recv_obj)

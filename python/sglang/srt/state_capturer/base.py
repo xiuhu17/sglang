@@ -13,6 +13,7 @@ from sglang.srt.mem_cache.pool_host.common import (
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.utils import is_cuda, is_hip
+from sglang.srt.utils.rl_overhead_timing import timed
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +231,7 @@ class BaseTopkCapturer:
         the host cache dtype, either the slice itself or a freshly allocated tensor."""
         return slice_gpu
 
+    @timed(lambda self: f"capture.get_topk.{type(self).__name__}")
     def get_topk(
         self,
         req_pool_idx: int,
@@ -252,6 +254,7 @@ class BaseTopkCapturer:
         )
         return self.host_cache.buffer[cache_pool_idx]
 
+    @timed(lambda self: f"capture.on_forward_end.{type(self).__name__}")
     def on_forward_end(
         self,
         forward_batch: ForwardBatch,

@@ -52,6 +52,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.state_capturer.routed_experts_forcing import (
     get_global_routed_experts_forcing,
 )
+from sglang.srt.utils.rl_overhead_timing import timed
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
@@ -233,6 +234,7 @@ class SchedulerOutputStreamer:
             )
         return stats
 
+    @timed("stream.output")
     def stream_output(
         self,
         reqs: List[Req],
