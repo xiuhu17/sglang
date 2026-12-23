@@ -31,6 +31,8 @@ logger = logging.getLogger(__name__)
 
 ENABLED: bool = envs.SGLANG_RL_OVERHEAD_TIMING.get()
 LOG_PREFIX = "RL_OVERHEAD_TIMING "
+# Logged when a timer itself fails. The totals of a process that logged it miss calls.
+FAILURE_MESSAGE = "An RL overhead timer failed"
 _LOG_INTERVAL_SECS = 60.0
 
 _F = TypeVar("_F", bound=Callable[..., Any])
@@ -45,7 +47,9 @@ class _Totals:
         self._started_at = time.perf_counter()
         self._num_calls = 0
         self._num_calls_logged = 0
+        self._num_failures = 0
         self._reporter: threading.Thread | None = None
+        self._reporter_start_at = 0.0
 
     def add(self, name: str, secs: float) -> None:
         with self._lock:
@@ -55,13 +59,28 @@ class _Totals:
             point[0] += secs
             point[1] += 1
             self._num_calls += 1
-            if self._reporter is None:
+            if (
+                self._reporter is None
+                and time.perf_counter() >= self._reporter_start_at
+            ):
+                # Left unset if the start raises; a log interval later a call tries again.
+                self._reporter_start_at = time.perf_counter() + _LOG_INTERVAL_SECS
                 reporter = threading.Thread(
                     target=self._report, name="rl-overhead-timing", daemon=True
                 )
-                # Left unset if the start raises, so that the next call tries again.
                 reporter.start()
                 self._reporter = reporter
+
+    def failed(self) -> None:
+        """Log that a timer failed, inside its ``except``: the first failure with
+        its stack, the later ones only when their count doubles."""
+        with self._lock:
+            self._num_failures += 1
+            count = self._num_failures
+        if count == 1:
+            logger.exception(FAILURE_MESSAGE)
+        elif count & (count - 1) == 0:
+            logger.error("%s %d times", FAILURE_MESSAGE, count)
 
     def line(self) -> str | None:
         """The log line of the totals, or None if they are as last logged."""
@@ -109,7 +128,7 @@ def timed(name: _Name) -> Callable[[_F], _F]:
                     _TOTALS.add(name if isinstance(name, str) else name(args[0]), secs)
                 except Exception:
                     # A timer must not replace what the call it times returns or raises.
-                    logger.exception("An RL overhead timer failed")
+                    _TOTALS.failed()
 
         return wrapper
 
