@@ -8,6 +8,7 @@ import json
 import unittest
 from unittest import mock
 
+from sglang.srt.environ import envs
 from sglang.srt.utils import rl_overhead_timing
 from sglang.srt.utils.rl_overhead_timing import LOG_PREFIX, time_method, timed
 
@@ -18,8 +19,14 @@ class _Encoder:
 
 
 class TestDisabled(unittest.TestCase):
+    def setUp(self):
+        # The process may run with the timers on.
+        patch = mock.patch.object(rl_overhead_timing, "ENABLED", False)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def test_default_is_disabled(self):
-        self.assertFalse(rl_overhead_timing.ENABLED)
+        self.assertIs(envs.SGLANG_RL_OVERHEAD_TIMING.default, False)
 
     def test_timed_returns_the_function(self):
         def fn():
