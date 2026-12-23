@@ -394,7 +394,8 @@ class TestMixWithRunningOutOfPlace(unittest.TestCase):
         self.assertEqual(extend_batch.prefix_lens, [0, 0, 5])
         self.assertEqual(extend_batch.extend_lens, [3, 3, 1])
         self.assertEqual(extend_batch.extend_num_tokens, 7)
-        self.assertEqual(extend_batch.extend_logprob_start_lens, [0, 0, 0])
+        # The decode tail returns no input logprobs: it starts at its extend length.
+        self.assertEqual(extend_batch.extend_logprob_start_lens, [0, 0, 1])
         # Routed-experts forcing: the decode tail's row is never forced.
         self.assertEqual(extend_batch.forced_routes.mask.tolist(), [True] * 6 + [False])
         self.assertFalse(extend_batch.is_prefill_only)
