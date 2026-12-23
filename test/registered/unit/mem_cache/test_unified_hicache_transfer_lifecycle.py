@@ -967,6 +967,10 @@ class TestCapturedRowsFollowTheKv(_LoadBackCase):
                 num_layers=self.LAYERS,
                 topk_size=self.TOPK,
                 name="routed_experts",
+                carry_in_host_memory=True,
+                carry_rows=lambda num_rows: torch.zeros(
+                    (num_rows, self.LAYERS, self.TOPK), dtype=torch.int32
+                ),
             )
         )
         for target, value in (
