@@ -1,4 +1,5 @@
 import logging
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Callable, Optional, Protocol, runtime_checkable
 
 import torch
@@ -10,6 +11,7 @@ from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.environ import envs
 from sglang.srt.layers.dp_attention import get_dp_tp_group
 from sglang.srt.layers.logprob_processor import compute_spec_logprobs
+from sglang.srt.layers.moe.utils import speculative_moe_backend_context
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -607,8 +609,16 @@ class DSparkWorkerV2(BaseSpecWorker):
             raise AttributeError(name)
         return getattr(self.target_worker, name)
 
+    @contextmanager
     def _draft_context(self):
-        return draft_tp_context(self.draft_parallel_layout)
+        # The draft is built, captured and run under --speculative-moe-runner-backend:
+        # a bundled draft keeps the release's FP4 experts, which the target's runner
+        # (flashinfer_cutedsl on an NVFP4 target) does not serve.
+        with (
+            draft_tp_context(self.draft_parallel_layout),
+            speculative_moe_backend_context(),
+        ):
+            yield
 
     def alloc_memory_pool(
         self,
