@@ -142,6 +142,8 @@ class TopkCaptureOutput:
         self.out_cache_loc = fn(self.out_cache_loc)
         self.topk = fn(self.topk)
 
+    # The rows' write to the host cache, which is inline here.
+    @timed(lambda self: f"capture.write_rows.{self.host_cache.name}")
     def finalize(self):
         self.host_cache.buffer[self.out_cache_loc] = self.topk
         hicache_carry.release_output(self.take_carry_output_id())
