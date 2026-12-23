@@ -91,9 +91,9 @@ def build_draft_tp_worker(
 
     # The draft's model construction runs its own MoE gates; the scope routes
     # their fusion decision to the speculative leaf and gives the target its
-    # ACTIVE value back. It deliberately does not swap runner_backend: these
-    # workers run the draft outside speculative_moe_backend_context, so a
-    # construction-only swap would build and execute under different backends.
+    # ACTIVE value back. It deliberately does not swap runner_backend: a
+    # construction-only swap would build and execute under different backends,
+    # so a worker that swaps it (DSpark) brackets the draft's whole lifecycle.
     with draft_model_build_scope():
         draft_worker = draft_worker_cls(
             server_args=server_args,
