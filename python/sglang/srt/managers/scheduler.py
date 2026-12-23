@@ -6361,6 +6361,7 @@ class Scheduler(
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.req_to_token_pool.reset_aux_cache_allocator()
+            hicache_carry.on_flush_cache()
             if (indexer_capturer := get_global_indexer_capturer()) is not None:
                 indexer_capturer.on_flush_cache()
             self.grammar_manager.clear()

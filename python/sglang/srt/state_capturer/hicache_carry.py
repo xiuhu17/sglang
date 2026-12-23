@@ -402,6 +402,15 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
             _wait_for_outstanding(deferral_id)
 
 
+def on_flush_cache() -> None:
+    """Invalidate every carried row: a flush drops the host KV they went with."""
+    for capturer in _capturers():
+        carry = getattr(capturer, "_hicache_carry", None)
+        if carry is not None:
+            carry.valid.zero_()
+            carry.owner.zero_()
+
+
 def reset() -> None:
     """Forget in-flight bookkeeping, e.g. when the capturers are destroyed."""
     global _active
