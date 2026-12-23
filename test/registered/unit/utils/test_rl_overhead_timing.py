@@ -142,6 +142,38 @@ class TestEnabled(unittest.TestCase):
         rl_overhead_timing.threading.Thread.assert_called_once()
         rl_overhead_timing.threading.Thread.return_value.start.assert_called_once()
 
+    def test_a_failing_reporter_start_keeps_the_result_and_is_retried(self):
+        thread = rl_overhead_timing.threading.Thread
+        thread.return_value.start.side_effect = [RuntimeError("no thread"), None]
+
+        @timed("point")
+        def fn():
+            return 1
+
+        with self.assertLogs(rl_overhead_timing.logger, "ERROR"):
+            self.assertEqual(fn(), 1)
+        self.assertEqual(fn(), 1)
+        self.assertEqual(fn(), 1)
+        self.assertEqual(thread.return_value.start.call_count, 2)
+        self.assertEqual(self._points()["point"][1], 3)
+
+    def test_a_failing_name_keeps_the_result_and_the_exception(self):
+        def name(first):
+            raise AttributeError("no name")
+
+        @timed(name)
+        def fn(first, fail):
+            if fail:
+                raise ValueError("refused")
+            return first
+
+        with self.assertLogs(rl_overhead_timing.logger, "ERROR"):
+            self.assertEqual(fn(1, False), 1)
+        with self.assertLogs(rl_overhead_timing.logger, "ERROR"):
+            with self.assertRaisesRegex(ValueError, "refused"):
+                fn(1, True)
+        self.assertIsNone(self.totals.line())
+
 
 if __name__ == "__main__":
     unittest.main()
