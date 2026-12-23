@@ -142,6 +142,22 @@ class TestEnabled(unittest.TestCase):
         rl_overhead_timing.threading.Thread.assert_called_once()
         rl_overhead_timing.threading.Thread.return_value.start.assert_called_once()
 
+    def test_a_failing_reporter_start_is_retried_a_log_interval_later(self):
+        thread = rl_overhead_timing.threading.Thread
+        thread.return_value.start.side_effect = RuntimeError("no thread")
+
+        @timed("point")
+        def fn():
+            return 1
+
+        with self.assertLogs(rl_overhead_timing.logger, "ERROR") as logs:
+            for _ in range(5):
+                self.assertEqual(fn(), 1)
+        self.assertEqual(thread.return_value.start.call_count, 1)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(self._points()["point"][1], 5)
+
+    @mock.patch.object(rl_overhead_timing, "_LOG_INTERVAL_SECS", 0.0)
     def test_a_failing_reporter_start_keeps_the_result_and_is_retried(self):
         thread = rl_overhead_timing.threading.Thread
         thread.return_value.start.side_effect = [RuntimeError("no thread"), None]
@@ -173,6 +189,30 @@ class TestEnabled(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "refused"):
                 fn(1, True)
         self.assertIsNone(self.totals.line())
+
+    def test_repeated_failures_log_the_stack_once_then_when_the_count_doubles(self):
+        def name(first):
+            raise AttributeError("no name")
+
+        @timed(name)
+        def fn(first):
+            return first
+
+        with self.assertLogs(rl_overhead_timing.logger, "ERROR") as logs:
+            for _ in range(5):
+                self.assertEqual(fn(1), 1)
+        self.assertEqual(
+            [record.getMessage() for record in logs.records],
+            [
+                rl_overhead_timing.FAILURE_MESSAGE,
+                rl_overhead_timing.FAILURE_MESSAGE + " 2 times",
+                rl_overhead_timing.FAILURE_MESSAGE + " 4 times",
+            ],
+        )
+        self.assertEqual(
+            [record.exc_info is not None for record in logs.records],
+            [True, False, False],
+        )
 
 
 if __name__ == "__main__":
