@@ -42,6 +42,7 @@ from sglang.srt.state_capturer.routed_experts_store import (
     unforced_recompute_tokens,
 )
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang.srt.utils.rl_overhead_timing import timed
 
 if TYPE_CHECKING:
     from sglang.srt.eplb.expert_location import ExpertLocationMetadata
@@ -168,6 +169,7 @@ class RoutedExpertsForcing:
             "max_tokens": self.store.max_tokens,
         }
 
+    @timed("forcing.admit")
     def admit(self, req: Req, *, key: str) -> Optional[str]:
         """Attach the request's held rows, or refuse it with the returned message."""
         force_len = req.routed_experts_start_len
@@ -195,6 +197,7 @@ class RoutedExpertsForcing:
         req.extra_key = f"{req.extra_key}|{namespace}" if req.extra_key else namespace
         return None
 
+    @timed("forcing.build_batch")
     def build_batch(
         self,
         *,
@@ -267,6 +270,7 @@ class RoutedExpertsForcing:
             return None
         return self.indexer.hold(slots.to("cpu", torch.int64))
 
+    @timed("forcing.snapshot_on_retract")
     def snapshot_on_retract(self, req: Req, *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request computed past its held rows.
 
@@ -294,6 +298,7 @@ class RoutedExpertsForcing:
         )
         state.retract_snapshots += 1
 
+    @timed("forcing.commit_on_finish")
     def commit_on_finish(self, req: Req, *, req_to_token: torch.Tensor) -> None:
         """Commit the session's rows: held rows below the force length, then this
         request's collected routed experts, with the indexer rows of its KV slots.

@@ -154,6 +154,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
 
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
+from sglang.srt.utils.rl_overhead_timing import timed
 
 T = TypeVar("T")
 
@@ -690,6 +691,7 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.host_pool_group is not None:
             self.host_pool_group.destroy()
 
+    @timed("prefix_cache.match_prefix")
     @rank_consensus(
         same_params=["params"],
         same_results=[
@@ -756,6 +758,7 @@ class UnifiedRadixCache(BasePrefixCache):
     def supports_prefix_sharing(self) -> bool:
         return not self.disable
 
+    @timed("prefix_cache.insert")
     @rank_consensus(
         same_params=["len(params.key)"],
         same_results=["result.prefix_len"],
@@ -788,10 +791,12 @@ class UnifiedRadixCache(BasePrefixCache):
             if self.buffer_pipeline is not None:
                 self.buffer_pipeline.end_insert_walk()
 
+    @timed("prefix_cache.evict")
     @rank_consensus(same_params=True, same_results=True)
     def evict(self, params: EvictParams) -> EvictResult:
         return self._evict(params)
 
+    @timed("prefix_cache.evict_for_alloc")
     @rank_consensus(same_params=True, same_results=True)
     def evict_for_alloc(self, demand: KVDemand) -> EvictResult:
         """Evict so that an allocation of ``demand`` (what it will take, not
@@ -994,6 +999,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 low = mid + 1
         return low * page
 
+    @timed("prefix_cache.evict_until")
     @rank_consensus(same_params=["params"], same_results=True)
     def evict_until(
         self, params: EvictParams, satisfied: Optional[Callable[[], bool]] = None
@@ -1445,6 +1451,7 @@ class UnifiedRadixCache(BasePrefixCache):
             pool=PoolName.KV.value,
         )
 
+    @timed("prefix_cache.inc_lock_ref")
     def inc_lock_ref(
         self, node_id: NodeId, skip_lock_components: Sequence[ComponentType] = ()
     ) -> IncLockRefResult:
@@ -1452,6 +1459,7 @@ class UnifiedRadixCache(BasePrefixCache):
             return IncLockRefResult()
         return self.tree_core.inc_lock_ref(node_id, skip_lock_components)
 
+    @timed("prefix_cache.dec_lock_ref")
     def dec_lock_ref(
         self,
         node_id: NodeId,

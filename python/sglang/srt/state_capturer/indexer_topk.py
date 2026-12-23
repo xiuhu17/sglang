@@ -38,6 +38,7 @@ from sglang.srt.state_capturer.indexer_topk_codec import (
 )
 from sglang.srt.state_capturer.routed_experts_forcing import forces_indexer_topk
 from sglang.srt.state_capturer.routed_experts_store import FileRows
+from sglang.srt.utils.rl_overhead_timing import timed
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -242,6 +243,7 @@ class NvmeMmapHostCache(BaseHostCache):
         self._carries.append(carry)
         return carry.buffer
 
+    @timed(lambda self: f"capture.write_rows.{self.name}")
     def write_rows(self, out_cache_loc: torch.Tensor, topk: torch.Tensor) -> None:
         if self.buffer is None or out_cache_loc.numel() == 0:
             return
@@ -466,6 +468,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             return
         super().capture(layer_id, topk_indices)
 
+    @timed("indexer.hold")
     def hold(self, slots: torch.Tensor) -> FileRows:
         """The stored rows of ``slots`` in a file of their own, removed with the
         last reference to them."""
@@ -481,6 +484,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         """Columns of a row as the host cache stores it."""
         return self.index_topk if self._ef is None else _EliasFanoHostCache.WORDS
 
+    @timed("indexer.read_held")
     def read_held(
         self, spans: Sequence[tuple[str, int, int]], *, pin_memory: bool = False
     ) -> torch.Tensor:
@@ -516,6 +520,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             )
         return topk
 
+    @timed("indexer.snapshot_on_retract")
     def snapshot_on_retract(self, req: "Req", *, req_to_token: torch.Tensor) -> None:
         """Hold the rows a retracted request captured past its held rows, so that it
         returns the rows of the forwards that produced its tokens rather than those
@@ -545,6 +550,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             held = req.held_indexer_topk = HeldIndexerRows(start)
         held.extend(self.host_cache.hold_rows(slots), end - start)
 
+    @timed("indexer.get_topk")
     def get_topk(
         self,
         req_pool_idx: int,
