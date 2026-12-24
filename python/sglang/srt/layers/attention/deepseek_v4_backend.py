@@ -403,7 +403,15 @@ def _prefill_graph_full_topk(layer, x, q_lora, pos, table):
     )
 
 
+def _force_captured_index_topk(layer, x, q_lora, pos):
+    forward_batch = get_tc_piecewise_forward_context().forward_batch
+    get_attn_backend()._force_captured_index_topk_break(
+        layer, x, q_lora, pos, forward_batch
+    )
+
+
 _bcg_prefill_graph_full_topk = eager_on_graph(True)(_prefill_graph_full_topk)
+_bcg_force_captured_index_topk = eager_on_graph(True)(_force_captured_index_topk)
 _bcg_low_ratio_source_projections = eager_on_graph(True)(_low_ratio_source_projections)
 
 
@@ -3685,6 +3693,9 @@ class DeepseekV4AttnBackend(
                     # Captured: sparse scores of the published blocks only, so
                     # nothing here depends on the context length.
                     self._low_ratio_index_topk_captured(layer, bufs["q"], bufs["w"])
+                    forced = get_forward().routed_experts_forced
+                    if forced is not None and forced.graph_forces_index_layers:
+                        _bcg_force_captured_index_topk(layer, x, q_lora, pos)
                 else:
                     # Eager break: dense scoring over the live context; the
                     # candidate source writes its block table for the consumers.
@@ -4174,8 +4185,8 @@ class DeepseekV4AttnBackend(
     def _force_low_ratio_prefill_topk(self, layer, inputs: PrefillInputs) -> bool:
         """Routed-experts forcing: the forced rows attend the top-k first computed
         for them, and the layer selects only for the other rows. Before capture,
-        which records it; extends that force them run eagerly, so only this path
-        selects for them. False if the forward forces no row of the layer."""
+        which records it. False if the forward forces no row of the layer. The
+        prefill graph forces them at its eager breaks instead."""
         if (forced := get_forward().routed_experts_forced) is None:
             return False
         slot = self._indexer_capturer_slots.get(layer.layer_id)
@@ -4200,6 +4211,52 @@ class DeepseekV4AttnBackend(
                 inputs.out_page_indices.index_copy_(0, rows, unforced.out_page_indices)
         force_prefill_selection(inputs, *held)
         return True
+
+    def _graph_forced_index_topk(
+        self, layer
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """Routed-experts forcing at an eager break of the prefill graph: ``(forced
+        token rows, their top-k)`` of the index layer, None if the replay forces
+        no row of it."""
+        if (forced := get_forward().routed_experts_forced) is None:
+            return None
+        slot = self._indexer_capturer_slots.get(layer.layer_id)
+        if slot is None or (held := forced.indexer_topk(slot)) is None:
+            return None
+        if self.forward_metadata.late_layer_tail is not None:
+            raise RuntimeError(
+                "indexer top-k forcing needs every row of the extend in order; "
+                "decoder SWA bounded replay runs other rows"
+            )
+        return held
+
+    @staticmethod
+    def _force_prefill_graph_topk(
+        inputs: PrefillInputs, rows: torch.Tensor, selection: torch.Tensor
+    ) -> None:
+        """The prefill graph's index layers select for every row of the extend:
+        the forced ``rows`` attend ``selection``, the top-k first computed for
+        them, instead. Before the attention reads the selection."""
+        inputs.out_raw_indices.index_fill_(0, rows, -1)
+        if inputs.out_page_indices is not None:
+            inputs.out_page_indices.index_fill_(0, rows, -1)
+        force_prefill_selection(inputs, rows, selection)
+
+    def _force_captured_index_topk_break(
+        self, layer, x, q_lora, pos, forward_batch
+    ) -> None:
+        """After a captured consumer, at an eager break of a prefill graph
+        captured with forcing: its forced rows, and the capture once more, which
+        the graph took before them."""
+        if (held := self._graph_forced_index_topk(layer)) is None:
+            return
+        inputs, real = self._prefill_graph_break_indexer_inputs(
+            layer, x, q_lora, pos, forward_batch
+        )
+        self._force_prefill_graph_topk(inputs, *held)
+        self._capture_low_ratio_prefill_topk(
+            layer.layer_id, inputs.out_raw_indices[:real]
+        )
 
     def _prefill_indexer_inputs_of_rows(
         self,
@@ -4426,7 +4483,24 @@ class DeepseekV4AttnBackend(
         """One full top-k layer at an eager break of the prefill graph, over the live
         batch at any context length: writes the sparse indices the attention break
         reads and, for the candidate source, the table the captured consumers read."""
-        indexer = layer.indexer
+        inputs, real = self._prefill_graph_break_indexer_inputs(
+            layer, x, q_lora, pos, forward_batch
+        )
+        if layer.indexer.is_candidate_source:
+            self.prefill_candidates.publish_prefill_graph(inputs, x.shape[0], table)
+        else:
+            self.full_topk_indexer.topk_prefill(inputs)
+        if (held := self._graph_forced_index_topk(layer)) is not None:
+            self._force_prefill_graph_topk(inputs, *held)
+        self._capture_low_ratio_prefill_topk(
+            layer.layer_id, inputs.out_raw_indices[:real]
+        )
+
+    def _prefill_graph_break_indexer_inputs(
+        self, layer, x, q_lora, pos, forward_batch
+    ) -> Tuple[PrefillInputs, int]:
+        """An index layer's inputs at an eager break of the prefill graph, and how
+        many rows they are: the live ones of the graph's static rows."""
         real = forward_batch.global_num_token_non_padded_cpu
         if real is None:
             real = x.shape[0]
@@ -4447,16 +4521,7 @@ class DeepseekV4AttnBackend(
             None,
             allow_row_shard=False,
         )
-        if not indexer.is_candidate_source:
-            self.full_topk_indexer.topk_prefill(inputs)
-            self._capture_low_ratio_prefill_topk(
-                layer.layer_id, inputs.out_raw_indices[:real]
-            )
-            return
-        self.prefill_candidates.publish_prefill_graph(inputs, x.shape[0], table)
-        self._capture_low_ratio_prefill_topk(
-            layer.layer_id, inputs.out_raw_indices[:real]
-        )
+        return inputs, real
 
     def get_swa_out_cache_loc(self, forward_batch: ForwardBatch) -> torch.Tensor:
         """Idle never trusts its metadata, which may be stale or unset: it writes

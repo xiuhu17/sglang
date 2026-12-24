@@ -1721,7 +1721,8 @@ class Envs:
     SGLANG_OPT_FUSED_FORCED_ROUTING = EnvBool(False)
     # Routed-experts forcing: capture the breakable prefill CUDA graph with the
     # gates' forcing, reading the forced rows from static buffers, so that an
-    # extend with forced rows replays the graph instead of running eagerly.
+    # extend with forced rows replays the graph instead of running eagerly. Its
+    # eager breaks write the forced rows of the index layers.
     SGLANG_OPT_PREFILL_GRAPH_FORCED_ROUTING = EnvBool(False)
 
     # ===================================================================

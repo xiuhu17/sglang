@@ -310,12 +310,10 @@ def _prefill_cuda_graph_allows_forced_routes(
     prefill_runner, forward_batch: ForwardBatch
 ) -> bool:
     """A prefill graph replays the gates' own top-k unless it was captured with
-    forcing, and its index layers' own: other forced extends run eagerly."""
-    if forward_batch.forced_routes is None:
-        return True
-    graph_forced_routes = getattr(prefill_runner, "forced_routes", None)
-    return graph_forced_routes is not None and graph_forced_routes.covers(
-        forward_batch.forced_routes
+    forcing: other forced extends run eagerly."""
+    return (
+        forward_batch.forced_routes is None
+        or getattr(prefill_runner, "forced_routes", None) is not None
     )
 
 

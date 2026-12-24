@@ -185,6 +185,129 @@ class TestForcePrefillSelection(CustomTestCase):
         self.assertTrue((inputs.out_page_indices[[0, 1, 3, 4, 5, 6]] == -1).all())
 
 
+class TestPrefillGraphIndexerForcing(CustomTestCase):
+    """The prefill graph's index layers select for every row; its eager breaks
+    then give the forced rows the top-k a replay holds for them."""
+
+    def _backend(self, held=True):
+        """A backend whose layer 3 is at capture slot 1 and whose full top-k and
+        candidate source pick a row's own position and position 0, and a replay
+        that forces rows 2 and 5 with a narrower top-k."""
+        backend = object.__new__(DeepseekV4AttnBackend)
+        backend._indexer_capturer_slots = {3: 1}
+        backend.forward_metadata = SimpleNamespace(late_layer_tail=None)
+        self.inputs = _inputs()
+        self.captured, self.asked, self.selected = [], [], []
+
+        def select(inputs, *table):
+            self.selected.append(table)
+            inputs.out_raw_indices[:] = -1
+            inputs.out_page_indices[:] = -1
+            inputs.out_raw_indices[:, 0] = inputs.positions
+            inputs.out_page_indices[:, 0] = 100 + inputs.positions
+            inputs.out_raw_indices[:, 3] = 0
+            inputs.out_page_indices[:, 3] = 100
+
+        def indexer_topk(slot):
+            self.asked.append(slot)
+            selection = torch.tensor([[1, 0, -1], [0, 4, 2]], dtype=torch.int32)
+            return (torch.tensor([2, 5]), selection) if held else None
+
+        backend.full_topk_indexer = SimpleNamespace(topk_prefill=select)
+        backend.prefill_candidates = SimpleNamespace(publish_prefill_graph=select)
+        backend._prefill_graph_break_indexer_inputs = lambda *args: (self.inputs, 7)
+        backend._capture_low_ratio_prefill_topk = lambda layer_id, raw: (
+            self.captured.append((layer_id, raw.clone()))
+        )
+        return backend, SimpleNamespace(indexer_topk=indexer_topk)
+
+    @staticmethod
+    def _layer(layer_id, *, source=False):
+        indexer = SimpleNamespace(is_candidate_source=source, uses_candidates=False)
+        return SimpleNamespace(layer_id=layer_id, indexer=indexer)
+
+    def _assert_forced(self):
+        raw, slots = self.inputs.out_raw_indices, self.inputs.out_page_indices
+        # Row 2 is request 0 at position 4; row 5 is request 1 at position 3, which
+        # sees four positions: 4 is dropped. Request 1's columns follow the six.
+        # Nothing the layer selected for them is left past the held top-k.
+        self.assertEqual(raw[2].tolist(), [1, 0, -1, -1])
+        self.assertEqual(slots[2].tolist(), [103, 100, -1, -1])
+        self.assertEqual(raw[5].tolist(), [0, -1, 2, -1])
+        self.assertEqual(slots[5].tolist(), [118, -1, 124, -1])
+        # The other rows keep what the layer selected for them.
+        self.assertEqual(raw[[0, 1, 3, 4, 6], 0].tolist(), [2, 3, 5, 2, 4])
+        self.assertEqual(slots[[0, 1, 3, 4, 6], 0].tolist(), [102, 103, 105, 102, 104])
+        self.assertEqual(raw[[0, 1, 3, 4, 6], 1:].tolist(), [[-1, -1, 0]] * 5)
+        self.assertEqual(slots[[0, 1, 3, 4, 6], 1:].tolist(), [[-1, -1, 100]] * 5)
+        # The capture holds the forced rows, as the eager forward's does.
+        (layer_id, captured), *more = self.captured
+        self.assertEqual((layer_id, more), (3, []))
+        self.assertTrue(torch.equal(captured, raw))
+
+    def test_full_top_k_break_forces_after_the_layer_selects(self):
+        for source in (False, True):
+            with self.subTest(source=source):
+                backend, forced = self._backend()
+                x = torch.zeros((8, 1))
+                with get_forward().scoped(routed_experts_forced=forced):
+                    backend._prefill_graph_full_topk_break(
+                        self._layer(3, source=source), x, x, None, None, "table"
+                    )
+                # The candidate source publishes its table for every row.
+                self.assertEqual(self.selected, [(8, "table")] if source else [()])
+                self.assertEqual(self.asked, [1])
+                self._assert_forced()
+
+    def test_full_top_k_break_of_an_unforced_replay_selects_freely(self):
+        for scope in ("no forcing", "nothing held", "not an index source"):
+            with self.subTest(scope):
+                backend, forced = self._backend(held=scope != "nothing held")
+                layer = self._layer(7 if scope == "not an index source" else 3)
+                x = torch.zeros((8, 1))
+                with get_forward().scoped(
+                    routed_experts_forced=None if scope == "no forcing" else forced
+                ):
+                    backend._prefill_graph_full_topk_break(
+                        layer, x, x, None, None, None
+                    )
+                raw = self.inputs.out_raw_indices
+                self.assertEqual(raw[:, 0].tolist(), [2, 3, 4, 5, 2, 3, 4])
+                self.assertEqual(raw[:, 1:].tolist(), [[-1, -1, 0]] * 7)
+                self.assertEqual(len(self.captured), 1)
+
+    def test_break_after_a_captured_consumer_forces_and_captures_again(self):
+        backend, forced = self._backend()
+        # The graph's captured consumer selected, for every row, and captured.
+        backend.full_topk_indexer.topk_prefill(self.inputs)
+        with get_forward().scoped(routed_experts_forced=forced):
+            backend._force_captured_index_topk_break(
+                self._layer(3), None, None, None, None
+            )
+        self.assertEqual(self.asked, [1])
+        self._assert_forced()
+
+    def test_break_after_a_captured_consumer_leaves_an_unforced_replay(self):
+        backend, forced = self._backend(held=False)
+        backend._prefill_graph_break_indexer_inputs = None  # not asked for
+        for scoped in (None, forced):
+            with get_forward().scoped(routed_experts_forced=scoped):
+                backend._force_captured_index_topk_break(
+                    self._layer(3), None, None, None, None
+                )
+        self.assertEqual(self.captured, [])
+        self.assertTrue((self.inputs.out_raw_indices == UNFORCED).all())
+
+    def test_breaks_refuse_the_late_layer_tail(self):
+        backend, forced = self._backend()
+        backend.forward_metadata.late_layer_tail = object()
+        with get_forward().scoped(routed_experts_forced=forced):
+            with self.assertRaisesRegex(RuntimeError, "every row of the extend"):
+                backend._force_captured_index_topk_break(
+                    self._layer(3), None, None, None, None
+                )
+
+
 class TestBoundedReplayGate(CustomTestCase):
     """Decoder SWA bounded replay runs the late layers over an extend's tail,
     which cannot take the forced rows of every position."""

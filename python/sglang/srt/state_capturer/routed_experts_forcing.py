@@ -431,8 +431,8 @@ class GraphForcedRoutes:
 
     The graph records the gates' forcing on these buffers; each replay loads its
     extend's rows into them, and the rows it does not force are masked off. The
-    graph's index layers select freely, so an extend that forces indexer rows
-    is not one it ``covers``.
+    graph's index layers select for every row, and its eager breaks then give
+    the forced rows the top-k a replay holds for them.
     """
 
     def __init__(self, *, forcing: RoutedExpertsForcing, max_tokens: int, device):
@@ -444,20 +444,18 @@ class GraphForcedRoutes:
             device=device,
         )
         self._layer_ordinals = forcing.layer_ordinals
+        self._indexer_capturer = forcing.indexer
         # Rows past this one are masked off.
         self._loaded_rows = 0
-
-    @staticmethod
-    def covers(batch: Optional[ForcingBatch]) -> bool:
-        """Whether a replay forces every row ``batch`` does."""
-        return batch is None or batch.forced_rows is None
+        # Of the loaded extend, for its index layers: as forcing_forward's.
+        self._indexer: Optional[tuple[torch.Tensor, torch.Tensor]] = None
+        self._host_mask: Optional[torch.Tensor] = None
 
     def load(self, batch: Optional[ForcingBatch], *, num_tokens: int) -> None:
         """Before a replay of an extend of ``num_tokens`` token rows."""
         rows = 0
+        self._indexer = self._host_mask = None
         if batch is not None:
-            if not self.covers(batch):
-                raise ValueError("a prefill graph does not force indexer rows")
             rows = batch.mask.shape[0]
             if rows != num_tokens:
                 raise ValueError(f"{num_tokens} rows but {rows} forcing rows")
@@ -465,6 +463,10 @@ class GraphForcedRoutes:
             self._routes[:rows].copy_(
                 batch.routes.to(self._routes.device, non_blocking=True)
             )
+            self._indexer = _forced_indexer_topk(
+                batch, self._indexer_capturer, device=self._routes.device
+            )
+            self._host_mask = batch.mask
         if self._loaded_rows > rows:
             self._mask[rows : self._loaded_rows].zero_()
         self._loaded_rows = rows
@@ -472,17 +474,23 @@ class GraphForcedRoutes:
     @contextlib.contextmanager
     def forward(self, num_tokens: int, *, capture: bool) -> Iterator[None]:
         """Expose the first ``num_tokens`` rows to every MoE gate of a capture or
-        of a replay, whose eager breaks run their gates again."""
+        of a replay, whose eager breaks run their gates again, and the loaded
+        extend's indexer rows to the index layers of a replay."""
         forced = _ForcedForward(
             batch=ForcingBatch(
                 mask=self._mask[:num_tokens], routes=self._routes[:num_tokens]
             ),
             layer_ordinals=self._layer_ordinals,
+            indexer=None if capture else self._indexer,
+            host_mask=None if capture else self._host_mask,
+            graph_forces_index_layers=self._indexer_capturer is not None,
         )
         with get_forward().scoped(routed_experts_forced=forced):
             yield
         if capture:
             forced.check_every_layer_forced()
+        else:
+            forced.check_every_index_layer_forced()
 
 
 def _forced_indexer_topk(
@@ -520,7 +528,11 @@ class _ForcedForward:
         layer_ordinals: dict[int, int],
         indexer: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
         host_mask: Optional[torch.Tensor] = None,
+        graph_forces_index_layers: bool = False,
     ):
+        # Whether this is a prefill graph whose replays force indexer rows: its
+        # captured index layers are each followed by a break that does.
+        self.graph_forces_index_layers = graph_forces_index_layers
         self._batch = batch
         self._layer_ordinals = layer_ordinals
         self._forced_layers: set[int] = set()
@@ -592,6 +604,9 @@ class _ForcedForward:
                 "routed-experts forcing never reached the gates of MoE layers "
                 f"{sorted(missing)}"
             )
+        self.check_every_index_layer_forced()
+
+    def check_every_index_layer_forced(self) -> None:
         if self._indexer is not None:
             # Likewise an index layer that selects outside the forced path.
             slots = set(range(self._indexer[1].shape[1]))

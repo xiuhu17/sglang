@@ -554,22 +554,6 @@ class TestGraphForcedRoutes(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "6 rows but 7 forcing rows"):
             self.graph.load(batch, num_tokens=6)
 
-    def test_covers_no_extend_that_forces_indexer_rows(self):
-        """The graph's index layers select freely: an extend that forces indexer
-        rows is not loaded but left to the eager forward."""
-        req = self._held_request(6)
-        batch = self.engine.forcing.build_batch(
-            reqs=[req], prefix_lens=[0], extend_lens=[7]
-        )
-        self.assertTrue(self.graph.covers(None))
-        self.assertTrue(self.graph.covers(batch))
-        with_indexer = msgspec.structs.replace(
-            batch, forced_rows=torch.nonzero(batch.mask).flatten()
-        )
-        self.assertFalse(self.graph.covers(with_indexer))
-        with self.assertRaisesRegex(ValueError, "does not force indexer rows"):
-            self.graph.load(with_indexer, num_tokens=7)
-
     def test_capture_requires_every_gate(self):
         """A capture whose forward did not force every MoE layer raises; a replay,
         whose captured gates do not run again, does not."""
@@ -1184,6 +1168,100 @@ class TestForcedRouting(CustomTestCase):
         for overrides in refused:
             with self.subTest(**overrides):
                 self.assertIsNotNone(problem(**overrides))
+
+
+class TestGraphForcedIndexerRows(CustomTestCase):
+    """A prefill graph's index layers: a capture forces none of their rows; a
+    replay hands them the rows of the extend it loaded."""
+
+    BUCKET = 12
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+        capturer = _indexer_capturer(enter_scope(self, tempfile.TemporaryDirectory()))
+        self.addCleanup(capturer.destroy)
+        self.engine = engine = _IndexerEngine(capturer)
+        set_global_routed_experts_forcing(engine.forcing)
+        self.graph = GraphForcedRoutes(
+            forcing=engine.forcing, max_tokens=self.BUCKET, device="cpu"
+        )
+        with self.graph.forward(self.BUCKET, capture=True):
+            forced = get_forward().routed_experts_forced
+            self.assertTrue(forced.graph_forces_index_layers)
+            self.assertIsNone(forced.indexer_topk(0))
+            self._gates(forced)
+
+        # Rows [0, 9) of the session are held; the weights then change.
+        self.req, _ = engine.request("s", list(range(10, 16)), force_len=0)
+        engine.extend(self.req, 0, 6)
+        self.req.output_ids.append(99)
+        engine.decode(self.req, 3)
+        engine.retract(self.req)
+        engine.version = 1
+        self.first = engine.selection(torch.arange(9), version=0)
+
+    def _gates(self, forced):
+        for layer in LAYOUT.moe_layer_ids:
+            ids, weights, logits = self.engine.gate(torch.arange(self.BUCKET), layer)
+            forced.force_routing(
+                topk_ids=ids,
+                topk_weights=weights,
+                router_logits=logits,
+                layer_id=layer,
+                topk_config=GATE,
+                packed=False,
+            )
+
+    def _batch(self, start, stop):
+        return self.engine.forcing.build_batch(
+            reqs=[self.req], prefix_lens=[start], extend_lens=[stop - start]
+        )
+
+    def _replay(self, batch, num_tokens, slots=range(INDEX_LAYERS)):
+        """What the index layers at capture ``slots`` are handed."""
+        self.graph.load(batch, num_tokens=num_tokens)
+        with self.graph.forward(self.BUCKET, capture=False):
+            forced = get_forward().routed_experts_forced
+            return forced, [forced.indexer_topk(slot) for slot in slots]
+
+    def test_replay_hands_the_index_layers_its_extends_rows(self):
+        forced, held = self._replay(self._batch(0, 10), 10)
+        for slot, (rows, topk) in enumerate(held):
+            self.assertEqual(rows.tolist(), list(range(9)))
+            self.assertTrue(torch.equal(topk, self.first[:, slot]))
+        # As the eager forward's: the rows an eager break's index layer selects for.
+        rows, per_request = forced.unforced_rows([10])
+        self.assertEqual((rows.tolist(), per_request), ([9], [1]))
+
+        # Positions [4, 12): the next replay holds its own extend's rows.
+        _, held = self._replay(self._batch(4, 12), 8)
+        for slot, (rows, topk) in enumerate(held):
+            self.assertEqual(rows.tolist(), list(range(5)))
+            self.assertTrue(torch.equal(topk, self.first[4:, slot]))
+
+        # An extend that forces nothing, then one that forces no indexer rows.
+        _, held = self._replay(None, 5)
+        self.assertEqual(held, [None] * INDEX_LAYERS)
+        routes_only = msgspec.structs.replace(
+            self._batch(0, 10), forced_rows=None, indexer=None
+        )
+        _, held = self._replay(routes_only, 10)
+        self.assertEqual(held, [None] * INDEX_LAYERS)
+
+    def test_replay_requires_every_index_layer(self):
+        """A replay whose forward left an index layer to select freely for the
+        forced rows raises, as the eager forward does."""
+        with self.assertRaisesRegex(RuntimeError, r"index layers at capture slots \[1"):
+            self._replay(self._batch(0, 10), 10, slots=[0])
+
+    def test_graph_without_indexer_rows_adds_no_index_layer_forcing(self):
+        engine = _Engine()
+        graph = GraphForcedRoutes(forcing=engine.forcing, max_tokens=4, device="cpu")
+        with contextlib.suppress(RuntimeError), graph.forward(4, capture=True):
+            self.assertFalse(
+                get_forward().routed_experts_forced.graph_forces_index_layers
+            )
 
 
 if __name__ == "__main__":
