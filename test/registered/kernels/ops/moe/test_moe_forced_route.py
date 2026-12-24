@@ -242,8 +242,18 @@ def test_apply_forced_routing_takes_the_kernel_only_where_it_covers() -> None:
     )
     assert torch.equal(ids, eager_ids) and torch.equal(weights, eager_weights)
 
+    # sigmoid weights are too far from the eager ones on a B200: the reference too.
+    assert not fused_op.covered(**inputs, scoring_func="sigmoid")
+    ids, weights = apply_forced_routing(
+        **inputs, scoring_func="sigmoid", **gate, fused=True
+    )
+    eager_ids, eager_weights = apply_forced_routing(
+        **inputs, scoring_func="sigmoid", **gate, fused=False
+    )
+    assert torch.equal(ids, eager_ids) and torch.equal(weights, eager_weights)
+
     wide_ids = dict(inputs, forced_ids=inputs["forced_ids"].long())
-    assert not fused_op.covered(**wide_ids, scoring_func="sigmoid")
+    assert not fused_op.covered(**wide_ids, scoring_func="sqrtsoftplus")
 
 
 if __name__ == "__main__":
