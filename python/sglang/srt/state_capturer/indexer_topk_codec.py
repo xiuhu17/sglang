@@ -482,7 +482,8 @@ class IndexerTopkEncoder:
         header = _HEADER.pack(
             _MAGIC, _VERSION, 0, num_layers, top_k, CHUNK_ROWS, num_rows
         )
-        return header + b"".join(chunks)
+        # One join: a first-turn stream is hundreds of MB, copy it once.
+        return b"".join([header, *chunks])
 
     def _encode_chunk(self, chunk: np.ndarray) -> bytes:
         return encode_indexer_chunk(chunk, self._compressor(), _canonical=True)
