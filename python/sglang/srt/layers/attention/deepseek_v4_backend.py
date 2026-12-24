@@ -4447,6 +4447,11 @@ class DeepseekV4AttnBackend(
             or num_rows < _INDEXER_TP_SHARD_MIN_ROWS
         ):
             return None
+        from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
+
+        if (capturer := get_global_indexer_capturer()) is not None:
+            if (slot := self._indexer_capturer_slots.get(layer.layer_id)) is not None:
+                capturer.note_row_shard(slot)
         return RowShard(
             group=parallel.attn_tp_group,
             rank=parallel.attn_tp_rank,

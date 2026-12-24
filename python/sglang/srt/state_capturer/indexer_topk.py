@@ -62,6 +62,12 @@ _MIN_RUN_ROWS = 16
 # them from a mapping of the held file, in place of a second copy of them out
 # of the cache.
 MAP_HELD_ENV = "SGLANG_INDEXER_NVME_MAP_HELD"
+# Diagnostic. Set to a directory, every attention-TP rank captures the rows its
+# own index layers select and appends their digests to a file of its own there
+# after each forward (state_capturer/indexer_rank_digest.py), to compare what
+# the ranks selected. It syncs and writes in every forward: never with a
+# throughput measurement.
+RANK_DIGEST_DIR_ENV = "SGLANG_DEBUG_DSV4_INDEXER_RANK_DIGEST_DIR"
 _LIBC_FALLOCATE = None
 
 
@@ -578,6 +584,8 @@ class _EliasFanoHostCache(NvmeMmapHostCache):
 class IndexerTopkCapturer(BaseTopkCapturer):
     # The Elias-Fano codec when rows are stored packed.
     _ef = None
+    # Whether a rank that keeps no rows captures them on the device as well.
+    _captures_on_every_rank = False
 
     def __init__(
         self,
@@ -634,7 +642,7 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             device=device,
             name="indexer_topk",
             allocate_host_cache=False,
-            allocate_device_cache=keeps_rows,
+            allocate_device_cache=keeps_rows or self._captures_on_every_rank,
             host_cache=nvme_host_cache,
         )
 
@@ -642,6 +650,11 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         if self.device_cache is None:
             return
         super().capture(layer_id, topk_indices)
+
+    def note_row_shard(self, layer_id: int) -> None:
+        """The attention-TP ranks share one selection of index layer ``layer_id``
+        in this forward, each scoring a shard of its rows. Only the rank digest
+        records it."""
 
     @timed("indexer.hold")
     def hold(self, slots: torch.Tensor) -> FileRows:
@@ -878,7 +891,14 @@ def _create_indexer_capturer_raw(
     device: str,
     use_ef: bool = False,
 ) -> Optional[IndexerTopkCapturer]:
+    digest_dir = os.environ.get(RANK_DIGEST_DIR_ENV)
     if not enable:
+        if digest_dir:
+            logger.warning(
+                "%s is set, but there is no indexer capture to digest: the "
+                "server does not return the indexer top-k",
+                RANK_DIGEST_DIR_ENV,
+            )
         return None
     if num_indexer_layers <= 0:
         logger.warning("No indexer layers found, IndexerTopkCapturer disabled")
@@ -888,7 +908,14 @@ def _create_indexer_capturer_raw(
             "Invalid index_topk=%s, IndexerTopkCapturer disabled", index_topk
         )
         return None
-    return IndexerTopkCapturer(
+    capturer_cls = IndexerTopkCapturer
+    if digest_dir:
+        from sglang.srt.state_capturer.indexer_rank_digest import (
+            RankDigestIndexerTopkCapturer,
+        )
+
+        capturer_cls = RankDigestIndexerTopkCapturer
+    return capturer_cls(
         num_tokens=num_tokens,
         num_indexer_layers=num_indexer_layers,
         index_topk=index_topk,
