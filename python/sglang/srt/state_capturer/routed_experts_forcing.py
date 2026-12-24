@@ -455,6 +455,7 @@ class _ForcedForward:
         self._host_mask = host_mask
         self._unforced_rows: Optional[tuple[torch.Tensor, list[int]]] = None
 
+    @timed("forcing.force_routing")
     def force_routing(
         self,
         *,
