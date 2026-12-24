@@ -34,6 +34,8 @@ from typing import TYPE_CHECKING, Iterator, Optional
 
 import torch
 
+from sglang.srt.utils.rl_overhead_timing import span, timed
+
 if TYPE_CHECKING:
     from sglang.srt.state_capturer.base import BaseTopkCapturer
 
@@ -204,6 +206,7 @@ def _copy_rows(source, source_indices, target, target_indices) -> None:
     target[target_indices] = source[source_indices].to(target.dtype)
 
 
+@timed("hicache.carry.backup")
 def backup(
     device_indices: torch.Tensor, host_indices: torch.Tensor, host_size: int
 ) -> None:
@@ -240,6 +243,7 @@ def backup(
             carry.valid[host[ready]] = True
 
 
+@timed("hicache.carry.load")
 def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
     """Copy the carry at ``host_indices`` into the capturer at ``device_indices``."""
     plans = []
@@ -260,15 +264,17 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
         if not carry.valid[host].all():
             raise _never_backed_up(capturer)
         plans.append((capturer, carry, device, host))
-    for capturer, carry, device, host in plans:
-        _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
+    with span("hicache.carry.load.copy"):
+        for capturer, carry, device, host in plans:
+            _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
     if plans and _outstanding:
         # The host rows can be reused before the captures land, so keep a copy.
         deferral_id = next(_deferral_ids)
-        _reloads[deferral_id] = [
-            (capturer, device, carry.store[host])
-            for capturer, carry, device, host in plans
-        ]
+        with span("hicache.carry.load.keep"):
+            _reloads[deferral_id] = [
+                (capturer, device, carry.store[host])
+                for capturer, carry, device, host in plans
+            ]
         _wait_for_outstanding(deferral_id)
 
 
@@ -345,6 +351,7 @@ def _release_dropped(output_id: int) -> None:
         release_output(output_id)
 
 
+@timed("hicache.carry.release_output")
 def release_output(output_id: int) -> None:
     """Called once a capture output's rows are in the capturer host buffer, or
     once it is dropped and will write none."""
@@ -363,17 +370,19 @@ def release_output(output_id: int) -> None:
 
 
 def _resolve(deferral_id: int) -> None:
-    for capturer, device, host in _deferred.pop(deferral_id, ()):
-        carry = capturer._hicache_carry
-        owned = carry.owner[host] == deferral_id
-        if not owned.any():
-            continue
-        device, host = device[owned], host[owned]
-        _copy_rows(capturer.host_cache.buffer, device, carry.store, host)
-        carry.owner[host] = 0
-        carry.valid[host] = True
-    for capturer, device, rows in _reloads.pop(deferral_id, ()):
-        capturer.host_cache.buffer[device] = rows
+    with span("hicache.carry.resolve.backup"):
+        for capturer, device, host in _deferred.pop(deferral_id, ()):
+            carry = capturer._hicache_carry
+            owned = carry.owner[host] == deferral_id
+            if not owned.any():
+                continue
+            device, host = device[owned], host[owned]
+            _copy_rows(capturer.host_cache.buffer, device, carry.store, host)
+            carry.owner[host] = 0
+            carry.valid[host] = True
+    with span("hicache.carry.resolve.reload"):
+        for capturer, device, rows in _reloads.pop(deferral_id, ()):
+            capturer.host_cache.buffer[device] = rows
 
 
 def _wait_for_outstanding(deferral_id: int) -> None:

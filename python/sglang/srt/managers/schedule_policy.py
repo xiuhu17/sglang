@@ -71,6 +71,7 @@ from sglang.srt.mem_cache.common import match_kv_cache, touch_waiting_prefix
 from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey, TreeNode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.srt.model_executor import encoder_swa_replay
+from sglang.srt.utils.rl_overhead_timing import span, timed
 
 if TYPE_CHECKING:
     from sglang.srt.managers.scheduler_components.request_retirer import (
@@ -234,6 +235,7 @@ class SchedulePolicy:
         # It is used to find the matching prefix for in-batch prefix caching.
         self.waiting_queue_radix_tree = RadixCache.create_simulated()
 
+    @timed("sched.calc_priority")
     def calc_priority(
         self,
         waiting: Iterable[Req],
@@ -1890,6 +1892,7 @@ class PrefillAdder:
         """whether running work must finish before another admission attempt"""
         return bool(self.can_run_list) or not self.running_batch.is_empty()
 
+    @timed("sched.adder.add_one_req")
     @capacity_decision
     def add_one_req(
         self, req: Req, has_chunked_req: bool, truncation_align_size: Optional[int]
@@ -1991,7 +1994,9 @@ class PrefillAdder:
                         window_host_hit_lengths=req.window_host_hit_lengths,
                         chunk_limit=admission.chunk_limit,
                     )
-                    if not self.memory_budget.prepare_load_back(**load_budget):
+                    with span("hicache.admit.prepare_load_back"):
+                        prepared = self.memory_budget.prepare_load_back(**load_budget)
+                    if not prepared:
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"
                         )

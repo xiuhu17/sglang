@@ -154,7 +154,7 @@ if TYPE_CHECKING:
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import DocReuse
 
 from sglang.srt.utils.rank_consensus_checker import rank_consensus
-from sglang.srt.utils.rl_overhead_timing import timed
+from sglang.srt.utils.rl_overhead_timing import span, timed
 
 T = TypeVar("T")
 
@@ -2381,6 +2381,7 @@ class UnifiedRadixCache(BasePrefixCache):
             for node_id in publish_node_ids:
                 self.write_backup_storage(node_id)
 
+    @timed("hicache.load_back")
     def load_back(
         self,
         node_id: NodeId,
@@ -2399,10 +2400,11 @@ class UnifiedRadixCache(BasePrefixCache):
 
         # Let each component pre-allocate per-request state for the load-back;
         # the finally below lets components recover it unless the load succeeds.
-        preps: dict[ComponentType, PrepareLoadBackResult] = {
-            comp.component_type: comp.prepare_load_back(node_id, req=req)
-            for comp in self._components_tuple
-        }
+        with span("hicache.load_back.component_prepare"):
+            preps: dict[ComponentType, PrepareLoadBackResult] = {
+                comp.component_type: comp.prepare_load_back(node_id, req=req)
+                for comp in self._components_tuple
+            }
         success = False
         try:
             success = self._load_back_transfers(
@@ -2415,8 +2417,9 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             return success
         finally:
-            for comp in self._components_tuple:
-                comp.finalize_load_back(req, preps[comp.component_type], success)
+            with span("hicache.load_back.component_finalize"):
+                for comp in self._components_tuple:
+                    comp.finalize_load_back(req, preps[comp.component_type], success)
 
     def _load_back_transfers(
         self,
@@ -2429,11 +2432,12 @@ class UnifiedRadixCache(BasePrefixCache):
         host_anchor_params: DecLockRefParams,
     ) -> bool:
         # Build the KV + per-component aux transfers.
-        kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
-        kv_tokens = len(kv_xfer.host_indices)
-        sidecar_xfers = self._build_sidecar_transfers(
-            CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
-        )
+        with span("hicache.load_back.build_spec"):
+            kv_xfer, comp_xfers = self.tree_core.build_load_back_spec(node_id, req=req)
+            kv_tokens = len(kv_xfer.host_indices)
+            sidecar_xfers = self._build_sidecar_transfers(
+                CacheTransferPhase.LOAD_BACK, kv_xfer, comp_xfers
+            )
 
         # Skip if there is nothing to load, or if the Full-KV transfer is too
         # small / exceeds memory quota. Aux transfers should still run even
@@ -2455,20 +2459,24 @@ class UnifiedRadixCache(BasePrefixCache):
                 comp_xfers.get(self.slot_id(TREE_BLOCK), ()),
                 c128_allocator.page_size,
             )
-            if not self.token_to_kv_pool_allocator.ensure_c128_capacity(
-                self, c128_num_pages
-            ):
+            with span("hicache.load_back.capacity_c128"):
+                c128_ready = self.token_to_kv_pool_allocator.ensure_c128_capacity(
+                    self, c128_num_pages
+                )
+            if not c128_ready:
                 self.dec_lock_ref(node_id, ancestor_lock_params)
                 self.dec_host_lock_ref(node_id, host_anchor_params)
                 return False
 
         token_slot = self.slot_id(TREE_TOKEN)
-        if not owner_rows_ready(
-            self,
-            self.token_to_kv_pool_allocator,
-            kv_tokens,
-            lambda: self._pool_available(token_slot),
-        ):
+        with span("hicache.load_back.capacity_rows"):
+            rows_ready = owner_rows_ready(
+                self,
+                self.token_to_kv_pool_allocator,
+                kv_tokens,
+                lambda: self._pool_available(token_slot),
+            )
+        if not rows_ready:
             self.dec_lock_ref(node_id, ancestor_lock_params)
             self.dec_host_lock_ref(node_id, host_anchor_params)
             return False
@@ -2477,14 +2485,15 @@ class UnifiedRadixCache(BasePrefixCache):
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
         try:
-            device_indices = self.cache_controller.load(
-                host_indices=kv_xfer.host_indices,
-                node_id=node_id,
-                extra_pools=aux_xfers or None,
-                on_allocated=lambda device: hicache_carry.load(
-                    kv_xfer.host_indices, device
-                ),
-            )
+            with span("hicache.load_back.controller_load"):
+                device_indices = self.cache_controller.load(
+                    host_indices=kv_xfer.host_indices,
+                    node_id=node_id,
+                    extra_pools=aux_xfers or None,
+                    on_allocated=lambda device: hicache_carry.load(
+                        kv_xfer.host_indices, device
+                    ),
+                )
         except Exception:
             self.dec_host_lock_ref(node_id, host_anchor_params)
             raise
@@ -2495,8 +2504,9 @@ class UnifiedRadixCache(BasePrefixCache):
             return False
 
         # Commit the loaded KV back onto the node + apply its emitted actions.
-        self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
-        self.name_loaded_window_rows_by_owner(aux_xfers)
+        with span("hicache.load_back.commit"):
+            self._commit_load_back(node_id, device_indices, kv_xfer, comp_xfers)
+            self.name_loaded_window_rows_by_owner(aux_xfers)
 
         receipt = _OngoingLoadBack(
             node_id,
@@ -4223,6 +4233,7 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    @timed("hicache.sync_ready_counts")
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -4315,6 +4326,7 @@ class UnifiedRadixCache(BasePrefixCache):
         # the request broadcast stays on gloo there, a one-source broadcast does not gain.
         return get_shm_exchange(group, "hicache", multihost=True)
 
+    @timed("hicache.writing_check")
     def writing_check(
         self, write_back: bool = False, finish_count: Optional[int] = None
     ) -> None:
@@ -4325,16 +4337,17 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if write_back:
             # Blocking: submit what is still queued, then wait for every ack.
-            cc.start_writing()
-            while self.ongoing_write_through:
-                for ack in cc.ack_write_queue:
-                    ack.finish_event.synchronize()
-                    for ack_id in ack.node_ids:
-                        if ack_id in self.ongoing_write_through:
-                            self._finish_write_through_ack(ack_id)
-                    self._log_write_ack_metrics(ack)
-                cc.ack_write_queue.clear()
-                assert len(self.ongoing_write_through) == 0
+            with span("hicache.writing_check.write_back"):
+                cc.start_writing()
+                while self.ongoing_write_through:
+                    for ack in cc.ack_write_queue:
+                        ack.finish_event.synchronize()
+                        for ack_id in ack.node_ids:
+                            if ack_id in self.ongoing_write_through:
+                                self._finish_write_through_ack(ack_id)
+                        self._log_write_ack_metrics(ack)
+                    cc.ack_write_queue.clear()
+                    assert len(self.ongoing_write_through) == 0
             return
 
         if finish_count is None:
@@ -4373,6 +4386,7 @@ class UnifiedRadixCache(BasePrefixCache):
             duration_ms = ack.start_event.elapsed_time(ack.finish_event)
             self.metrics_collector.observe_backup_duration(duration_ms / 1000.0)
 
+    @timed("hicache.loading_check")
     def loading_check(self, finish_count: Optional[int] = None) -> None:
         """Poll load-back completions."""
         cc = self.cache_controller
@@ -4442,6 +4456,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
     # ---- HiCache: Scheduler Entry Points ----
 
+    @timed("hicache.init_load_back")
     @rank_consensus(same_params=["params.host_hit_length"])
     def init_load_back(
         self,
@@ -4535,6 +4550,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 + ", ".join(dead)
             )
 
+    @timed("hicache.check_events")
     def check_hicache_events(self) -> None:
         """Called per scheduler step to poll async HiCache events."""
         if self.linker is not None:
@@ -4616,12 +4632,14 @@ class UnifiedRadixCache(BasePrefixCache):
         self.writing_check(write_back=True)
         self.loading_check(finish_count=len(cc.ack_load_queue))
 
+    @timed("hicache.flush_pending_backups")
     def flush_pending_backups(self) -> None:
         """Submit pending D2H backups as a merged operation."""
         if self.linker is not None or self.cache_controller is None:
             return
         self.cache_controller.start_writing()
 
+    @timed("hicache.start_loading")
     def ready_to_load_host_cache(self) -> int:
         """Notify the cache controller to start the KV cache loading."""
         if self.linker is not None:
