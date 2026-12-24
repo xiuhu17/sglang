@@ -1,4 +1,5 @@
 import copy
+import os
 import pickle
 import threading
 import unittest
@@ -26,7 +27,12 @@ from sglang.srt.managers.io_struct import (
     flatten_output_ids,
 )
 from sglang.srt.runtime_context import get_context
-from sglang.srt.state_capturer.indexer_topk_codec import ZSTD, IndexerTopkEncoder
+from sglang.srt.state_capturer.indexer_topk_codec import (
+    NATIVE_ENCODE_ENV,
+    ZSTD,
+    IndexerTopkEncoder,
+    load_sgit_encode_chunk,
+)
 from sglang.srt.state_capturer.routed_experts_codec import (
     BASE64_INT32,
     RoutedExpertsEncoder,
@@ -435,6 +441,33 @@ class TestEventLoopRowEncoding(CustomTestCase):
                 self.assertEqual(sent, expected)
                 # The handler alone, as the multi-worker loop calls it, still encodes.
                 self.assertIsInstance(pickle.loads(expected[0]).indexer_topk[0], str)
+
+    def test_chunk_kernel_sends_what_numpy_sends(self):
+        """Requests whose rows finish encoding out of order, among them one
+        aborted before it had rows and one aborted part way through a chunk."""
+        if load_sgit_encode_chunk() is None:
+            self.skipTest("the host JIT toolchain is unavailable")
+
+        def rows(seed, num_rows):
+            # Ascending ids, then the padding: the rows the scheduler sends.
+            unsorted = _indexer_rows(seed, num_rows).view(np.uint32)
+            return np.sort(unsorted, axis=-1).view(np.int32)
+
+        rows_per_output = [rows(0, 130), None, rows(1, 64), rows(2, 37), rows(3, 65)]
+        outputs = _row_outputs({}, rows_per_output)
+        with mock.patch.dict(os.environ, {NATIVE_ENCODE_ENV: "0"}):
+            numpy_only = self._detokenizer(ZSTD)
+        expected = _handled(numpy_only, copy.deepcopy(outputs))
+        detok = self._detokenizer(ZSTD)
+        # The first output's rows are still encoding when the third's are done.
+        self._hold_first_encode_until(detok, release_on=4)
+
+        with mock.patch.object(
+            detok.indexer_topk_encoder, "_encode_numpy", side_effect=AssertionError
+        ):
+            sent, _ = _sent_by_event_loop(detok, outputs)
+
+        self.assertEqual(sent, expected)
 
     def test_holds_a_bounded_number_of_outputs_unsent(self):
         outputs = _row_outputs({}, [_indexer_rows(i, 2) for i in range(7)])

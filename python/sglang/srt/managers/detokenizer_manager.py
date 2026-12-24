@@ -17,7 +17,7 @@ import logging
 import signal
 import traceback
 from collections import defaultdict, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Deque, Dict, List, Optional, Tuple, Union
 
 import psutil
@@ -187,6 +187,18 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         time_method(
             self.indexer_topk_encoder, "encode_per_request", "detok.encode_indexer_topk"
         )
+        # Which of the two encoders took a request's rows: the chunk kernel, or
+        # NumPy, which also takes the rows the kernel returns None for.
+        time_method(
+            self.indexer_topk_encoder,
+            "_encode_native",
+            "detok.encode_indexer_topk.native",
+        )
+        time_method(
+            self.indexer_topk_encoder,
+            "_encode_numpy",
+            "detok.encode_indexer_topk.numpy",
+        )
 
     def init_request_dispatcher(self):
         self._request_dispatcher = TypeBasedDispatcher(
@@ -225,12 +237,17 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
         while unsent:
             rows = getattr(unsent[0], "indexer_topk", None)
             if isinstance(rows, Future):
-                if not rows.done() and (
-                    wait_above is None or len(unsent) <= wait_above
-                ):
-                    return
+                if not rows.done():
+                    if wait_above is None or len(unsent) <= wait_above:
+                        return
+                    self._wait_for_oldest_rows(rows)
                 unsent[0].indexer_topk = rows.result()
             sock_send(self.send_to_tokenizer, unsent.popleft())
+
+    @timed("detok.wait_oldest_indexer_topk")
+    def _wait_for_oldest_rows(self, rows: Future):
+        """The loop takes no batch meanwhile: the scheduler's outputs queue up."""
+        wait([rows])
 
     def _encode_indexer_topk(
         self, rows_list: Optional[list]

@@ -17,6 +17,8 @@ reads.
 
 from __future__ import annotations
 
+import logging
+import os
 import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +30,8 @@ import zstandard
 
 if TYPE_CHECKING:
     import torch
+
+logger = logging.getLogger(__name__)
 
 BASE64_INT32 = "base64_int32"
 ZSTD = "zstd"
@@ -68,6 +72,50 @@ def load_ef_unpack():
                 cpp_wrappers=[("unpack", "indexer_ef::unpack")],
             ).unpack
     return _ef_unpack
+
+
+# ``SGLANG_INDEXER_TOPK_NATIVE_ENCODE=0`` encodes zstd chunks with NumPy alone, as
+# before the host kernel below. Both produce the same bytes.
+NATIVE_ENCODE_ENV = "SGLANG_INDEXER_TOPK_NATIVE_ENCODE"
+_sgit_encode_chunk = None
+_sgit_encode_chunk_failed = False
+_sgit_encode_chunk_lock = threading.Lock()
+
+
+def native_encode_enabled() -> bool:
+    return os.environ.get(NATIVE_ENCODE_ENV, "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+        "off",
+    )
+
+
+def load_sgit_encode_chunk():
+    """The host kernel that writes a chunk's uncompressed payload, or None if it
+    does not build or load: the encoder then encodes with NumPy. Built on first
+    use, as ``load_ef_unpack``."""
+    global _sgit_encode_chunk, _sgit_encode_chunk_failed
+    if _sgit_encode_chunk is not None or _sgit_encode_chunk_failed:
+        return _sgit_encode_chunk
+    with _sgit_encode_chunk_lock:
+        if _sgit_encode_chunk is None and not _sgit_encode_chunk_failed:
+            try:
+                from sglang.kernels.jit.utils import load_jit
+
+                _sgit_encode_chunk = load_jit(
+                    "indexer_sgit_host",
+                    cpp_files=["deepseek_v4/indexer_sgit.h"],
+                    cpp_wrappers=[("encode_chunk", "indexer_sgit::encode_chunk")],
+                ).encode_chunk
+            except Exception:
+                _sgit_encode_chunk_failed = True
+                logger.warning(
+                    "The indexer top-k chunk kernel is unavailable; encoding with "
+                    "NumPy, which is slower and gives the same bytes.",
+                    exc_info=True,
+                )
+    return _sgit_encode_chunk
 
 
 def unpack_indexer_rows(rows: np.ndarray) -> np.ndarray:
@@ -365,23 +413,87 @@ class IndexerTopkEncoder:
         if encoding not in (BASE64_INT32, ZSTD):
             raise ValueError(f"unsupported indexer top-k encoding {encoding!r}")
         self._zstd = encoding == ZSTD
-        # A request's chunks are self-contained, and numpy and zstd release the GIL
-        # while encoding one, so they encode in parallel. The pool starts its
-        # threads on first use.
+        self._native = self._zstd and native_encode_enabled()
+        # A request's chunks are self-contained, and the chunk kernel and zstd
+        # release the GIL while encoding one, so they encode in parallel. The pool
+        # starts its threads on first use.
         self._pool = ThreadPoolExecutor(
             _ENCODE_THREADS, thread_name_prefix="indexer-topk-encode"
         )
         self._thread_state = threading.local()
 
-    def _encode_chunk(self, chunk: np.ndarray) -> bytes:
+    def _compressor(self) -> zstandard.ZstdCompressor:
         # A ZstdCompressor must not compress on two threads at once.
         compressor = getattr(self._thread_state, "compressor", None)
         if compressor is None:
             compressor = zstandard.ZstdCompressor(level=_LEVEL)
             self._thread_state.compressor = compressor
-        return encode_indexer_chunk(chunk, compressor, _canonical=True)
+        return compressor
+
+    def _encode_native(self, rows: RowInput) -> Optional[bytes]:
+        """``rows`` encoded through the chunk kernel, or None for rows it leaves
+        to ``encode_indexer_chunk``: those of another dtype or shape than the
+        scheduler sends, and those that are not canonical or do not unpack, which
+        that path sorts or raises on."""
+        if not isinstance(rows, np.ndarray) and hasattr(rows, "detach"):
+            rows = rows.detach().cpu().numpy()
+        if not isinstance(rows, np.ndarray) or rows.ndim != 3:
+            return None
+        packed = rows.dtype == np.uint32
+        num_rows, num_layers, width = rows.shape
+        top_k = 512 if packed else width
+        if (
+            rows.dtype not in (np.uint32, np.int32)
+            or (packed and width != _EF_WORDS)
+            or not (num_rows and num_layers and 0 < top_k <= 0xFFFF)
+        ):
+            return None
+        kernel = load_sgit_encode_chunk()
+        if kernel is None:
+            return None
+        import torch
+
+        flat = torch.from_numpy(
+            np.ascontiguousarray(rows).view(np.int32).reshape(-1, width)
+        )
+        capacity = _max_uncompressed_chunk_bytes(CHUNK_ROWS, num_layers, top_k)
+
+        def encode(start: int) -> Optional[bytes]:
+            state = self._thread_state
+            payload = getattr(state, "payload", None)
+            if payload is None or payload.shape[0] < capacity:
+                payload = state.payload = torch.empty(capacity, dtype=torch.uint8)
+                state.payload_view = memoryview(payload.numpy())
+            c = min(CHUNK_ROWS, num_rows - start)
+            size = kernel(flat, payload, start, c, num_layers, int(packed))
+            if size < 0:
+                return None
+            frame = self._compressor().compress(state.payload_view[:size])
+            return _CHUNK_HEADER.pack(c, 0, len(frame)) + frame
+
+        starts = range(0, num_rows, CHUNK_ROWS)
+        # ``map`` yields in chunk order, so the bytes match a serial encode.
+        chunks = (
+            list(self._pool.map(encode, starts)) if len(starts) > 1 else [encode(0)]
+        )
+        if any(chunk is None for chunk in chunks):
+            return None
+        header = _HEADER.pack(
+            _MAGIC, _VERSION, 0, num_layers, top_k, CHUNK_ROWS, num_rows
+        )
+        return header + b"".join(chunks)
+
+    def _encode_chunk(self, chunk: np.ndarray) -> bytes:
+        return encode_indexer_chunk(chunk, self._compressor(), _canonical=True)
 
     def encode_bytes(self, rows: RowInput) -> bytes:
+        if self._native:
+            encoded = self._encode_native(rows)
+            if encoded is not None:
+                return encoded
+        return self._encode_numpy(rows)
+
+    def _encode_numpy(self, rows: RowInput) -> bytes:
         arr = _to_int32_array(rows)
         if not self._zstd:
             return arr.tobytes()

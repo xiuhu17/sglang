@@ -1,9 +1,11 @@
 """Unit tests for DeepSeek-V4.1 indexer top-k layer mapping, slot translation, and SGIT codec."""
 
 import importlib.util
+import os
 import sys
 import types
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -129,6 +131,183 @@ class TestDSV41IndexerTopkCodec(unittest.TestCase):
         dup = np.array([[[5, 5, -1]]], dtype=np.int32)
         with pytest.raises(ValueError, match="duplicate"):
             _CODEC.canonicalize_indexer_rows(dup)
+
+
+def _captured_rows(seed, num_rows, num_layers=2, start=500, max_id=None):
+    """Canonical int32 [num_rows, num_layers, 512] as captured: row t selects
+    among ``start + t + 1`` positions, all of them while there are at most 512,
+    and keeps most of the row before it."""
+    rng = np.random.default_rng(seed)
+    rows = np.full((num_rows, num_layers, 512), -1, dtype=np.int32)
+    for layer in range(num_layers):
+        current = np.empty(0, dtype=np.int64)
+        for t in range(num_rows):
+            visible = start + t + 1
+            if visible <= 512:
+                current = np.arange(visible)
+            else:
+                keep = current[rng.random(current.size) < 0.8]
+                fresh = np.setdiff1d(
+                    rng.choice(max_id or visible, size=512, replace=False), keep
+                )
+                rng.shuffle(fresh)
+                current = np.sort(np.concatenate([keep, fresh[: 512 - keep.size]]))
+            rows[t, layer, : current.size] = current
+    return rows
+
+
+def _ef_words(rows):
+    """Canonical int32 [..., 512] rows as the uint32 [..., 176] Elias-Fano words
+    the scheduler sends: 512 low bytes, then a 1536-bit bitmap whose i-th set
+    bit is at ``(value >> 8) + i``, with padding as ``value >> 8 == 1024``."""
+    flat = rows.reshape(-1, 512)
+    valid = flat >= 0
+    low = np.where(valid, flat & 0xFF, 0).astype(np.uint8)
+    position = np.where(valid, flat >> 8, 1024).astype(np.int64) + np.arange(512)
+    bits = np.zeros((flat.shape[0], 1536), dtype=np.uint8)
+    np.put_along_axis(bits, position, 1, axis=1)
+    bitmap = np.packbits(bits, axis=1, bitorder="little")
+    words = np.concatenate([low, bitmap], axis=1).view("<u4")
+    return words.reshape(*rows.shape[:-1], 176)
+
+
+def _encoder(native):
+    with patch.dict(os.environ, {_CODEC.NATIVE_ENCODE_ENV: "1" if native else "0"}):
+        return _CODEC.IndexerTopkEncoder(_CODEC.ZSTD)
+
+
+class TestIndexerTopkChunkKernel(unittest.TestCase):
+    """The chunk kernel encodes the bytes the NumPy encode does."""
+
+    def _kernel_encoder(self):
+        if _CODEC.load_sgit_encode_chunk() is None:
+            self.skipTest("the host JIT toolchain is unavailable")
+        return _encoder(native=True)
+
+    def _assert_kernel_matches_numpy(self, sent, rows):
+        kernel, numpy_only = self._kernel_encoder(), _encoder(native=False)
+        expected = numpy_only.encode_bytes(sent)
+        with patch.object(kernel, "_encode_numpy", side_effect=AssertionError):
+            # Twice: worker threads reuse their payload buffers and compressors.
+            self.assertEqual(kernel.encode_bytes(sent), expected)
+            self.assertEqual(kernel.encode_bytes(sent), expected)
+        np.testing.assert_array_equal(_CODEC.decode_indexer_topk_bytes(expected), rows)
+
+    def test_one_chunk_and_chunk_boundaries(self):
+        rows = _captured_rows(0, 200)
+        # A layer without a selection yet, one that then loses it, and a row
+        # that shares nothing with the row before it.
+        rows[:3, 1] = -1
+        rows[70, 0] = -1
+        rows[128, 1] = np.arange(1000, 1512)
+        words = _ef_words(rows)
+        for count in (1, 2, 63, 64, 65, 127, 128, 129, 200):
+            with self.subTest(count=count):
+                self._assert_kernel_matches_numpy(rows[:count], rows[:count])
+                self._assert_kernel_matches_numpy(words[:count], rows[:count])
+        self._assert_kernel_matches_numpy(torch.from_numpy(rows), rows)
+        self._assert_kernel_matches_numpy(torch.from_numpy(words), rows)
+        # A view that is not contiguous.
+        self._assert_kernel_matches_numpy(rows[::2], rows[::2])
+
+    def test_other_shapes_and_the_largest_ids(self):
+        # Ids up to the largest an Elias-Fano row holds, then the largest valid.
+        rows = _captured_rows(1, 70, num_layers=3, start=300_000, max_id=1 << 18)
+        rows[-1, :, -1] = (1 << 18) - 1
+        self._assert_kernel_matches_numpy(_ef_words(rows), rows)
+        rows[-1, :, -1] = (1 << 30) - 1
+        self._assert_kernel_matches_numpy(rows, rows)
+        narrow = np.sort(_captured_rows(2, 66, num_layers=5)[..., :13], axis=-1)
+        narrow[:, :, 11:] = -1
+        self._assert_kernel_matches_numpy(narrow, narrow)
+        one = np.arange(3, dtype=np.int32).reshape(3, 1, 1) - 1
+        self._assert_kernel_matches_numpy(one, one)
+
+    def test_rows_left_to_numpy(self):
+        kernel, numpy_only = self._kernel_encoder(), _encoder(native=False)
+        rows = _captured_rows(3, 150)
+        unsorted = rows.copy()
+        unsorted[140, 1] = unsorted[140, 1, ::-1]  # In the third chunk.
+        padded_first = rows.copy()
+        padded_first[2, 0, 0] = -1
+        for name, sent in (
+            ("no rows", rows[:0]),
+            ("no rows packed", _ef_words(rows)[:0]),
+            ("unsorted", unsorted),
+            ("padding before an id", padded_first),
+            ("int64", rows.astype(np.int64)),
+        ):
+            with self.subTest(name):
+                self.assertEqual(
+                    kernel.encode_bytes(sent), numpy_only.encode_bytes(sent)
+                )
+        duplicate = rows.copy()
+        duplicate[100, 0, 7] = duplicate[100, 0, 6]
+        below = rows.copy()
+        below[100, 0, 0] = -2
+        above = rows.copy()
+        above[100, 0, -1] = 1 << 30
+        unwritten = _ef_words(rows)
+        unwritten[100, 1] = 0
+        for name, sent, error in (
+            ("duplicate", duplicate, "duplicate valid indices"),
+            ("below", below, "outside"),
+            ("above", above, "outside"),
+            ("unwritten packed row", unwritten, "Invalid indexer EF row"),
+            ("2D", rows[0], "must be 3D"),
+            ("packed width", rows.astype(np.uint32), "176 words wide"),
+        ):
+            with self.subTest(name):
+                messages = []
+                for encoder in (kernel, numpy_only):
+                    with pytest.raises(Exception, match=error) as raised:
+                        encoder.encode_bytes(sent)
+                    messages.append((raised.type, str(raised.value)))
+                self.assertEqual(messages[0], messages[1])
+
+    def test_requests_encoding_at_once_keep_their_own_bytes(self):
+        """The detokenizer encodes several requests at a time on one encoder."""
+        kernel, numpy_only = self._kernel_encoder(), _encoder(native=False)
+        requests = [
+            _ef_words(_captured_rows(seed, count))
+            for seed, count in enumerate((300, 1, 64, 129, 5, 200, 65, 2))
+        ]
+        expected = [numpy_only.encode(sent) for sent in requests]
+        with ThreadPoolExecutor(4) as pool:
+            for _ in range(3):
+                self.assertEqual(list(pool.map(kernel.encode, requests)), expected)
+
+    def test_encodes_with_numpy_when_the_kernel_does_not_load(self):
+        rows = _captured_rows(4, 70)
+        expected = _encoder(native=False).encode_bytes(rows)
+        with (
+            patch.object(_CODEC, "_sgit_encode_chunk", None),
+            patch.object(_CODEC, "_sgit_encode_chunk_failed", False),
+            patch(
+                "sglang.kernels.jit.utils.load_jit", side_effect=OSError("no compiler")
+            ) as load_jit,
+        ):
+            encoder = _encoder(native=True)
+            with self.assertLogs(_CODEC.logger, level="WARNING") as logs:
+                self.assertEqual(encoder.encode_bytes(rows), expected)
+            # It is neither built nor reported again.
+            self.assertEqual(encoder.encode_bytes(rows), expected)
+            self.assertIsNone(_CODEC.load_sgit_encode_chunk())
+        self.assertEqual(load_jit.call_count, 1)
+        self.assertEqual(len(logs.records), 1)
+
+    def test_the_switch_encodes_with_numpy_alone(self):
+        rows = _captured_rows(5, 70)
+        with patch.object(_CODEC, "load_sgit_encode_chunk", side_effect=AssertionError):
+            for value in ("0", "false"):
+                with patch.dict(os.environ, {_CODEC.NATIVE_ENCODE_ENV: value}):
+                    encoder = _CODEC.IndexerTopkEncoder(_CODEC.ZSTD)
+                np.testing.assert_array_equal(
+                    _CODEC.decode_indexer_topk(encoder.encode(rows)), rows
+                )
+            # Neither does the base64_int32 format use the kernel.
+            encoder = _CODEC.IndexerTopkEncoder(_CODEC.BASE64_INT32)
+            self.assertEqual(encoder.encode_bytes(rows), rows.tobytes())
 
 
 class TestPageIndicesToRawIndices(unittest.TestCase):

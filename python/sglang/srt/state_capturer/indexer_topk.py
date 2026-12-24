@@ -35,6 +35,8 @@ from sglang.srt.state_capturer.indexer_topk_codec import (
     decode_indexer_topk,
     is_zstd_indexer_topk,
     load_ef_unpack,
+    load_sgit_encode_chunk,
+    native_encode_enabled,
 )
 from sglang.srt.state_capturer.routed_experts_forcing import forces_indexer_topk
 from sglang.srt.state_capturer.routed_experts_store import FileRows
@@ -451,6 +453,9 @@ class IndexerTopkCapturer(BaseTopkCapturer):
                 nvme_host_cache = NvmeMmapHostCache(
                     num_tokens, num_indexer_layers, index_topk, "indexer_topk"
                 )
+            # Likewise the kernel that encodes them as zstd chunks.
+            if self.sort_rows and native_encode_enabled():
+                load_sgit_encode_chunk()
         super().__init__(
             num_tokens=num_tokens,
             max_batch_size=max_batch_size,
