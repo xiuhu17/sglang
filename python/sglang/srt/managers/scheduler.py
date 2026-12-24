@@ -228,6 +228,7 @@ from sglang.srt.managers.min_free_slots_delayer import (
     MinFreeSlotsDelayer,
     resolve_min_free_slots,
 )
+from sglang.srt.managers.mm_page_identity import has_mm_pad_ids
 from sglang.srt.managers.mm_utils import duplicate_pad_mm_input_ids
 from sglang.srt.managers.multimodal_processor import get_mm_processor, import_processors
 from sglang.srt.managers.overlap_utils import (
@@ -3394,6 +3395,34 @@ class Scheduler(
         radix_native_session = (
             recv_req.session_id is not None and self.enable_session_radix_cache
         )
+
+        if (
+            mm_input_error is None
+            and recv_req.mm_inputs is None
+            and recv_req.input_embeds is None
+            and has_mm_pad_ids(recv_req.input_ids)
+            and self.model_config.is_multimodal
+        ):
+            # The embedder gives a batch's media rows to every position holding
+            # one of their pad ids, whichever request it is in. Refused ahead of
+            # the session route, where a recorded turn would hand the ids on to
+            # the turns appended to it.
+            req = self._create_generation_req(
+                recv_req,
+                recv_req.rid,
+                recv_req.input_text,
+                recv_req.input_ids,
+                recv_req.sampling_params,
+                vocab_size=self.model_config.vocab_size,
+                http_worker_ipc=recv_req.http_worker_ipc,
+            )
+            req.tokenizer = self.tokenizer
+            self._reject_bad_request(
+                req,
+                "input_ids hold token ids reserved for multimodal inputs, "
+                "but the request has no multimodal input",
+            )
+            return
 
         if session_id is None or radix_native_session:
             # Normal non-session request, or a radix-native session request
