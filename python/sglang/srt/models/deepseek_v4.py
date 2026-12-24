@@ -320,6 +320,12 @@ DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
 ]
 
 
+def _settles_deepgemm_mxfp8_input(layer) -> bool:
+    """Whether the linear's quant method resolves ``deepgemm_mxfp8_input`` at load."""
+    method = layer.quant_method
+    return isinstance(method, Fp8LinearMethod) and method.block_quant
+
+
 def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
     if _is_xpu:
         return envs.SGLANG_OPT_FUSE_MHC_POST_PRE.get()
@@ -1545,11 +1551,17 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wq_b_permuted = False
         if self.use_mega_attention:
+            # Only a block-quantized Fp8LinearMethod settles the request once
+            # weights load; on any other method it would stay set and the layer
+            # would be fed an MXFP8 pair (NVFP4 keeps these linears unquantized).
             self.wo_b.deepgemm_mxfp8_input = (
-                self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
+                _settles_deepgemm_mxfp8_input(self.wo_b)
+                and self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
             )
             if self.fuse_wqa_wkv:
-                self.wqkv_a.deepgemm_mxfp8_input = True
+                self.wqkv_a.deepgemm_mxfp8_input = _settles_deepgemm_mxfp8_input(
+                    self.wqkv_a
+                )
 
         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
         # Static eligibility; token count and wo_b's output format are checked
