@@ -49,27 +49,17 @@ def _unsupported_derived_weight_cache_error(
 ) -> Optional[str]:
     """Reject online weight updates that derived-weight caches cannot survive.
 
-    Compensated mHC projections and HPC-Ops bf16xfp32 GEMM retain derived
-    weight splits that in-place loader writes do not refresh. Model-owned
-    caches can also declare this constraint via ``_derived_weight_cache_error``.
-    Reject before writing weights to avoid serving stale cached values,
-    including references retained by captured CUDA graphs. These constraints
-    must be startup-determined and rank-uniform so all workers reject together.
-    """
-    if model is not None and any(
-        getattr(module, "_hc_attn_tf32_parts", None) is not None
-        or getattr(module, "_hc_ffn_tf32_parts", None) is not None
-        or getattr(module, "_hc_attn_bf16_parts", None) is not None
-        or getattr(module, "_hc_ffn_bf16_parts", None) is not None
-        for module in model.modules()
-    ):
-        return (
-            "Online weight updates are not supported while compensated mHC "
-            "weight splits are active: captured CUDA graphs retain these derived "
-            "weights. Restart with SGLANG_OPT_DEEPGEMM_HC_PRENORM=0 to use "
-            "online weight updates."
-        )
+    HPC-Ops bf16xfp32 GEMM retains a derived weight split that in-place loader
+    writes do not refresh. Model-owned caches can also declare this constraint
+    via ``_derived_weight_cache_error``. Reject before writing weights to avoid
+    serving stale cached values, including references retained by captured CUDA
+    graphs. These constraints must be startup-determined and rank-uniform so all
+    workers reject together.
 
+    Compensated mHC splits are not such a cache: ``post_load_weights`` rewrites
+    them in the tensors captured graphs read, and the layers reject only the
+    direct format, which skips it (``_direct_weight_update_error``).
+    """
     if model is not None:
         # Model-owned caches can publish the same rank-uniform constraint
         # without importing individual model implementations in the updater.
