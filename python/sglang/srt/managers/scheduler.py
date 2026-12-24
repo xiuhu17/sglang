@@ -3936,6 +3936,10 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.NULL:
             if self._abort_on_queued_limit(req):
                 return
+            # The padded tokens are final here, and no request reaches the
+            # radix tree without passing through.
+            if (page_size := self._mm_shared_cache_page_size()) is not None:
+                req.bind_multimodal_cache_namespace(page_size)
             self._prefetch_kvcache(req)
             if self.uocr_runtime is None:
                 move([req], self.waiting_queue)
@@ -3961,6 +3965,43 @@ class Scheduler(
                 req.time_stats.set_wait_queue_entry_time()
         else:
             raise ValueError(f"Invalid {self.disaggregation_mode=}")
+
+    def _mm_shared_cache_page_size(self) -> Optional[int]:
+        """The radix page size if image requests may share the text namespace.
+
+        Sharing needs a cache that returns state only for whole pages matched
+        token by token within one namespace, on a causal model. Only the plain
+        device radix tree is known to; everywhere else, None keeps each image
+        request in a namespace of its own. Depends on launch config alone, so
+        every rank agrees.
+        """
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+        tree = self.tree_cache
+        if (
+            envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
+            or type(tree) is not UnifiedRadixCache
+            or self.disable_radix_cache
+            or tree.page_size != self.page_size
+            or tree.cache_controller is not None
+            or tree.uocr_doc_reuse is not None
+            or self.enable_hierarchical_cache
+            or self.enable_hicache_storage
+            or self.enable_unified_cache_external_linker
+            or self.enable_session_radix_cache
+            or self.is_hybrid_ssm
+            or self.dllm_config is not None
+            # draft KV and bigram keys are not covered yet
+            or not self.spec_algorithm.is_none()
+            or self.disaggregation_mode != DisaggregationMode.NULL
+            or get_disagg().language_only
+            or get_disagg().encoder_only
+            or get_parallel().attn_cp_size > 1
+            or get_parallel().dcp_size > 1
+            or get_parallel().pp_size > 1
+        ):
+            return None
+        return tree.page_size
 
     def _reject_bad_request(self, req: Req, error_msg: str) -> None:
         """Return a validation error as a 400 without running the model."""

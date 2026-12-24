@@ -330,6 +330,7 @@ class TestAdmissionAbortNotEnqueued(CustomTestCase):
             processed_tokens_counter=0,
             _set_or_validate_priority=MagicMock(return_value=True),
             _abort_on_queued_limit=MagicMock(return_value=False),
+            _mm_shared_cache_page_size=MagicMock(return_value=None),
             _prefetch_kvcache=MagicMock(),
             invariant_checker=MagicMock(),
         )

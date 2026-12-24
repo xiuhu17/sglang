@@ -401,6 +401,10 @@ class MultimodalProcessorOutput(
     # for transformers-compatibility
     token_type_ids: Optional[torch.Tensor] = None
 
+    # The model is a causal decoder whose KV at a position depends only on the
+    # tokens and image spans up to it, so KV before an image may be shared.
+    has_causal_image_positions: bool = False
+
     # A ClassVar, so it never goes on the wire. A processor's subclass sets it to
     # have wrap_shm_features also move large model_specific_data tensors to SHM.
     shm_model_specific_data: ClassVar[bool] = False
@@ -425,6 +429,7 @@ class MultimodalProcessorOutput(
             vision_position_ids=d.get("vision_position_ids"),
             media_nums_per_sample=d.get("media_nums_per_sample"),
             visible_frame_counts=d.get("visible_frame_counts"),
+            has_causal_image_positions=d.get("has_causal_image_positions", False),
         )
 
     def map_object_fields(
@@ -619,6 +624,9 @@ class MultimodalInputs:
     media_nums_per_sample: Optional[List[int]] = None
     visible_frame_counts: Optional[torch.Tensor] = None
 
+    # see MultimodalProcessorOutput.has_causal_image_positions
+    has_causal_image_positions: bool = False
+
     def get_mrope_position_delta_on_device(self, device) -> torch.Tensor:
         # Rebuilding this from Python ints every decode step costs a blocking H2D copy.
         if self.mrope_position_delta_device_cache is None:
@@ -708,6 +716,7 @@ class MultimodalInputs:
             mm_items=mm_items,
             padded_input_ids=obj.padded_input_ids,
             token_modalities=token_modalities,
+            has_causal_image_positions=obj.has_causal_image_positions,
         )
         optional_args = [
             "mrope_positions",
@@ -804,4 +813,5 @@ class MultimodalInputs:
                 # set token_ids
                 if getattr(self, key, None) is None:
                     setattr(self, key, getattr(other, key, None))
+        self.has_causal_image_positions &= other.has_causal_image_positions
         # other args would be kept intact

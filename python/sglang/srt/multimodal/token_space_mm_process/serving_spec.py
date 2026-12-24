@@ -19,6 +19,8 @@ class TokenSpaceServingSpec:
     # False for a model without M-RoPE: the scheduler's fallback then gets none
     # without rebuilding the items.
     uses_mrope_positions: bool = True
+    # See MultimodalProcessorOutput.has_causal_image_positions.
+    has_causal_image_positions: bool = False
 
     def __init__(self, hf_config):
         self.hf_config = hf_config

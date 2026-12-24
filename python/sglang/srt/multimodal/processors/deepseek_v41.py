@@ -129,4 +129,5 @@ class DeepseekV41ImageProcessor(BaseMultimodalProcessor):
             input_ids=tokens,
             mm_items=self._prepare_mm_items_for_transport(items),
             im_token_id=self.image_token_id,
+            has_causal_image_positions=True,
         )
