@@ -81,8 +81,8 @@ class ForcingState(msgspec.Struct, kw_only=True):
     unforced_tokens: int = 0
     retract_snapshots: int = 0
     refused: Optional[str] = None
-    # The indexer rows the request's commit held, which start at ``force_len``,
-    # until its response takes them.
+    # Where a response maps them, the indexer rows the request's commit held,
+    # which start at ``force_len``, until its response takes them.
     committed_indexer: Optional[FileRows] = None
 
     def meta_info(self) -> dict:
@@ -334,7 +334,11 @@ class RoutedExpertsForcing:
                     req_to_token[req.kv.req_pool_idx, state.force_len : len(tokens) - 1]
                 ),
             )
-            if req.return_indexer_topk:
+            if (
+                own.indexer is not None
+                and req.return_indexer_topk
+                and self.indexer.host_cache.maps_held
+            ):
                 state.committed_indexer = own.indexer
             rows = state.held.truncated(state.force_len).extended(own)
             if self.store.commit(

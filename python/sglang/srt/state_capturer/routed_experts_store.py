@@ -58,7 +58,11 @@ class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
 
 
 class _RowsFile:
-    """A file of rows, removed with the last reference to it."""
+    """A file of rows, removed with the last reference to it.
+
+    Written once, before it is one of these, and never again: a response may
+    map it (``NvmeMmapHostCache.map_held_rows``), and a mapping shows a later
+    write to its file."""
 
     def __init__(self, path: str, *, dtype: np.dtype, shape: tuple[int, ...]):
         self.path = path

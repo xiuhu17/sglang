@@ -984,7 +984,7 @@ class TestMappedResponseRows(CustomTestCase):
         return engine.capturer.host_cache.buffer.index_select(0, slots)
 
     @staticmethod
-    def finish(engine, req):
+    def finish(engine, req, *, indexer=True):
         """Finish as the result processor does: the routes and their commit,
         then the indexer rows. Returns the copies out of the cache those took."""
         pool = SimpleNamespace(req_to_token=engine.req_to_token)
@@ -1005,7 +1005,10 @@ class TestMappedResponseRows(CustomTestCase):
             patch.object(cache, "read_rows", wraps=cache.read_rows) as read_rows,
         ):
             SchedulerBatchResultProcessor._maybe_collect_routed_experts(processor, req)
-            SchedulerBatchResultProcessor._maybe_collect_indexer_topk(processor, req)
+            if indexer:
+                SchedulerBatchResultProcessor._maybe_collect_indexer_topk(
+                    processor, req
+                )
         return read_rows.call_count
 
     def assert_sent_as(self, rows, expected):
@@ -1107,6 +1110,67 @@ class TestMappedResponseRows(CustomTestCase):
         self.assert_sent_as(rows, expected)
         self.assertFalse(torch.equal(other.indexer_topk[:9], expected))
 
+    def test_file_a_response_maps_is_not_written_again(self):
+        """A mapping shows what is later written to its file, and faults past a
+        truncation of it: whatever a session does next, a held file is written
+        once, where it is made."""
+        engine = self.engine()
+        cache = engine.capturer.host_cache
+        prompt = list(range(10, 16))
+        turn1 = self.request(engine, "s", prompt, force_len=0)
+        engine.extend(turn1, 0, 6)
+        turn1.output_ids.append(99)
+        engine.decode(turn1, 3)
+        expected = self.copied_out(engine, turn1).clone()
+        self.assertEqual(self.finish(engine, turn1), 0)
+        rows = turn1.indexer_topk
+        (path,) = self.held_files()
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        # Any write to the file from here on moves its modification time.
+        os.utime(fd, ns=(0, 0))
+        mapped = os.fstat(fd)
+
+        # The next turn is forced from a part of the file, holds rows of its own
+        # at a retract, and commits that part as a file of the session's.
+        tokens = prompt + list(turn1.output_ids) + [7, 8, 9]
+        turn2 = self.request(engine, "s", tokens, force_len=5)
+        engine.version = 1
+        engine.extend(turn2, 0, 13)
+        turn2.output_ids.append(98)
+        engine.decode(turn2, 2)
+        engine.retract(turn2)
+        engine.version = 2
+        engine.extend(turn2, 0, 14)
+        self.assertEqual(self.finish(engine, turn2), 0)
+        self.assertNotIn(path, [span[0] for span in self._session_files(engine, "s")])
+        # Another session's commit, the session's end, and a weight update's
+        # flush of a cache whose slots are other requests' by then.
+        other = self.request(engine, "t", list(range(40, 52)), force_len=0)
+        engine.extend(other, 0, 12)
+        other.output_ids.append(1)
+        self.assertEqual(self.finish(engine, other), 0)
+        engine.forcing.store.invalidate("s")
+        cache.write_rows(
+            torch.arange(64), torch.full((64, 2, 4), 77, dtype=torch.int32)
+        )
+        cache.on_flush_cache()
+        cache.evict_page_cache()
+
+        now = os.fstat(fd)
+        self.assertEqual(
+            (now.st_size, now.st_mtime_ns), (mapped.st_size, mapped.st_mtime_ns)
+        )
+        self.assertEqual(os.pread(fd, now.st_size, 0), expected.numpy().tobytes())
+        self.assert_sent_as(rows, expected)
+
+    @staticmethod
+    def _session_files(engine, key):
+        """``(file, first row, rows)`` of the indexer rows the store keeps for
+        ``key``."""
+        rows = engine.forcing.store._entries[key].rows
+        return list(rows.indexer_spans(0, rows.end))
+
     def test_mapping_is_private_to_the_response(self):
         """Nothing written to a response's rows reaches the file the session's
         next turn is forced from."""
@@ -1151,6 +1215,33 @@ class TestMappedResponseRows(CustomTestCase):
         self.assertIsNone(silent.indexer_topk)
         self.assertIsNone(silent.routed_experts_forcing_state.committed_indexer)
         self.assertEqual(len(self.held_files()), 1)
+
+    def test_commit_keeps_its_file_for_a_response_that_maps_it(self):
+        """Elsewhere a finish takes no reference to the file but the session's:
+        a server that collects the routes alone leaves none on the request."""
+        for maps_held in (True, False):
+            with self.subTest(maps_held=maps_held):
+                engine = self.engine(maps_held)
+                req = self.request(engine, "s", list(range(10, 16)), force_len=0)
+                engine.extend(req, 0, 6)
+                req.output_ids.append(99)
+                engine.decode(req, 3)
+                self.finish(engine, req, indexer=False)
+                kept = req.routed_experts_forcing_state.committed_indexer
+                (span,) = self._session_files(engine, "s")
+                self.assertEqual(span[1:], (0, 9))
+                self.assertEqual(
+                    None if kept is None else kept.span, span if maps_held else None
+                )
+        # A model without index layers holds no indexer rows to keep.
+        engine = _Engine()
+        set_global_routed_experts_forcing(engine.forcing)
+        req = self.request(engine, "s", list(range(10, 16)), force_len=0)
+        engine.extend(req, 0, 6)
+        req.output_ids.append(99)
+        engine.finish(req)
+        self.assertIsNone(req.routed_experts_forcing_state.committed_indexer)
+        self.assertEqual(engine.forcing.store._entries["s"].rows.end, 6)
 
     def test_rows_that_are_not_the_held_files_are_copied_out_of_the_cache(self):
         engine = self.engine()

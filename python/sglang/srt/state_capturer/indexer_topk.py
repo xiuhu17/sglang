@@ -408,7 +408,11 @@ class NvmeMmapHostCache(BaseHostCache):
 
     def hold_rows(self, cache_pool_idx: torch.Tensor) -> str:
         """Copy the stored rows of ``cache_pool_idx`` to a file of their own, next
-        to the cache's, and return it; the caller removes the file."""
+        to the cache's, and return it; the caller removes the file.
+
+        The file is written here and never again: ``map_held_rows`` maps it,
+        and a mapping shows a later write to its file and faults past a
+        truncation of it."""
         assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
         if self._held_dir is None:
             self._held_dir = tempfile.mkdtemp(
