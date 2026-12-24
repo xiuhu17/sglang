@@ -189,7 +189,11 @@ def main() -> None:
         legacy, native = make_encoder(False), make_encoder(True)
         if codec.load_sgit_encode_chunk() is None:
             raise SystemExit("the chunk kernel did not load")
-        wire = native.encode_bytes(sent)
+        # Not encode_bytes: it encodes with NumPy the rows the kernel refuses,
+        # and the comparison below would then compare NumPy with itself.
+        wire = native._encode_native(sent)
+        if wire is None:
+            raise SystemExit(f"{num_rows} rows: the chunk kernel left them to NumPy")
         if wire != legacy.encode_bytes(sent):
             raise SystemExit(f"{num_rows} rows: the two encoders' bytes differ")
         if not np.array_equal(codec.decode_indexer_topk_bytes(wire), rows):

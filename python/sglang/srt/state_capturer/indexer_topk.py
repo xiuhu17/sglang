@@ -53,7 +53,49 @@ _DEFAULT_NVME_EVICT_BYTES = 2 * _GB
 # Rows gathered at a time: 44 MiB of packed rows for eight layers.
 _GATHER_ROWS = 8192
 _HOLD_LOG_INTERVAL_SECS = 60
+# Set to 1, a run of at least ``_MIN_RUN_ROWS`` consecutive slots is written
+# and held with file I/O, which copies the run at once; the mapping takes a
+# fault on every page of it. The file and the held files keep the same bytes.
+RUN_IO_ENV = "SGLANG_INDEXER_NVME_RUN_IO"
+_MIN_RUN_ROWS = 16
 _LIBC_FALLOCATE = None
+
+
+def run_io_enabled() -> bool:
+    return os.environ.get(RUN_IO_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def _long_runs(slots: np.ndarray, num_slots: int) -> list[tuple[int, int]]:
+    """``[begin, end)`` in ``slots`` of each run of at least ``_MIN_RUN_ROWS``
+    consecutive slots of a cache of ``num_slots``."""
+    if slots.ndim != 1 or slots.size < _MIN_RUN_ROWS:
+        return []
+    consecutive = slots[1:] - slots[:-1] == 1
+    # A decode forward's slots, one of each request: no run to look for.
+    if np.count_nonzero(consecutive) < _MIN_RUN_ROWS - 1:
+        return []
+    cuts = np.flatnonzero(~consecutive) + 1
+    begins = np.concatenate(([0], cuts))
+    ends = np.concatenate((cuts, [slots.size]))
+    long = (
+        (ends - begins >= _MIN_RUN_ROWS)
+        & (slots[begins] >= 0)
+        & (slots[ends - 1] < num_slots)
+    )
+    return list(zip(begins[long].tolist(), ends[long].tolist()))
+
+
+def _pwrite_all(fd: int, data: np.ndarray, offset: int) -> None:
+    view = memoryview(np.ascontiguousarray(data)).cast("B")
+    while view:
+        written = os.pwrite(fd, view, offset)
+        view = view[written:]
+        offset += written
 
 
 def _get_libc_fallocate():
@@ -158,6 +200,7 @@ class NvmeMmapHostCache(BaseHostCache):
         self._ops_logged_at = time.monotonic()
         self._fd = -1
         self._mm: Optional[mmap.mmap] = None
+        self._run_io = run_io_enabled()
         self._written_bytes_since_evict = 0
         self._evict_interval_bytes = (
             evict_interval_bytes
@@ -210,6 +253,13 @@ class NvmeMmapHostCache(BaseHostCache):
             topk_size,
             self._nbytes / _GB,
         )
+        if self._run_io:
+            logger.info(
+                "NvmeMmapHostCache[%s] writes and holds runs of %d or more "
+                "consecutive slots with file I/O",
+                self.name,
+                _MIN_RUN_ROWS,
+            )
 
     def _count_op(self, op: str, started: float) -> None:
         """Count a call of ``op`` that began at ``started``, and log the counts
@@ -250,7 +300,8 @@ class NvmeMmapHostCache(BaseHostCache):
         if self.buffer is None or out_cache_loc.numel() == 0:
             return
         started = time.monotonic()
-        self.buffer[out_cache_loc] = topk
+        if not self._write_runs(out_cache_loc, topk):
+            self.buffer[out_cache_loc] = topk
         self._count_op("write_rows", started)
         self._written_bytes_since_evict += topk.numel() * topk.element_size()
         if (
@@ -258,6 +309,56 @@ class NvmeMmapHostCache(BaseHostCache):
             and self._written_bytes_since_evict >= self._evict_interval_bytes
         ):
             self.evict_page_cache()
+
+    def _write_runs(self, slots: torch.Tensor, rows: torch.Tensor) -> bool:
+        """Write the rows of the long runs of ``slots`` to the file, whose pages
+        the mapping shares, and the other rows through the mapping; False, with
+        nothing written, if there is no such run or the rows are not the file's
+        bytes as they are."""
+        if (
+            not self._run_io
+            or self._fd < 0
+            or rows.dtype != self.buffer.dtype
+            or rows.shape != (slots.numel(), *self.buffer.shape[1:])
+            or rows.device.type != "cpu"
+            or slots.device.type != "cpu"
+        ):
+            return False
+        slots_np = slots.numpy()
+        runs = _long_runs(slots_np, self.num_tokens)
+        if not runs:
+            return False
+        rest = np.ones(slots_np.size, dtype=bool)
+        for begin, end in runs:
+            rest[begin:end] = False
+        if rest.any():
+            # First: a slot outside the cache raises here, as without the runs.
+            keep = torch.from_numpy(rest)
+            self.buffer[slots[keep]] = rows[keep]
+        rows_np = rows.numpy()
+        row_bytes = self._nbytes // self.num_tokens
+        for begin, end in runs:
+            _pwrite_all(self._fd, rows_np[begin:end], int(slots_np[begin]) * row_bytes)
+        return True
+
+    def _hold_runs(self, f, cache_pool_idx: torch.Tensor) -> None:
+        """Write the rows of ``cache_pool_idx`` to ``f`` in order: a long run
+        from the mapping as it is, and the rows between runs gathered."""
+        runs = []
+        if self._run_io and self._fd >= 0:
+            runs = _long_runs(cache_pool_idx.numpy(), self.num_tokens)
+        done = 0
+        for begin, end in runs:
+            self._hold_gathered(f, cache_pool_idx[done:begin])
+            first = int(cache_pool_idx[begin])
+            f.write(self.buffer[first : first + end - begin].numpy())
+            done = end
+        self._hold_gathered(f, cache_pool_idx[done:])
+
+    def _hold_gathered(self, f, cache_pool_idx: torch.Tensor) -> None:
+        for start in range(0, cache_pool_idx.numel(), _GATHER_ROWS):
+            span = cache_pool_idx[start : start + _GATHER_ROWS]
+            f.write(self.buffer.index_select(0, span).numpy())
 
     def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
         assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
@@ -278,9 +379,7 @@ class NvmeMmapHostCache(BaseHostCache):
         path = os.path.join(self._held_dir, f"{self._num_held_files}.rows")
         started = time.monotonic()
         with open(path, "wb") as f:
-            for start in range(0, cache_pool_idx.numel(), _GATHER_ROWS):
-                span = cache_pool_idx[start : start + _GATHER_ROWS]
-                f.write(self.buffer.index_select(0, span).numpy())
+            self._hold_runs(f, cache_pool_idx)
         # The copy runs in the scheduler, once per retracted request and, with
         # routed-experts forcing, once per finished request of a session.
         now = time.monotonic()

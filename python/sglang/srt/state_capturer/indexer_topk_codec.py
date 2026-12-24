@@ -108,6 +108,7 @@ def load_sgit_encode_chunk():
                     cpp_files=["deepseek_v4/indexer_sgit.h"],
                     cpp_wrappers=[("encode_chunk", "indexer_sgit::encode_chunk")],
                 ).encode_chunk
+                logger.info("The indexer top-k chunk kernel is loaded.")
             except Exception:
                 _sgit_encode_chunk_failed = True
                 logger.warning(

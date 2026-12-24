@@ -342,6 +342,125 @@ class TestIndexerTopkHold(unittest.TestCase):
         with self.assertRaises(IndexError):
             cache.read_rows(torch.tensor([-1]))
 
+    def _run_io_caches(self, num_slots=4096):
+        """The same cache with and without ``RUN_IO_ENV``."""
+        caches = []
+        for value in ("0", "1"):
+            with patch.dict(os.environ, {mod.RUN_IO_ENV: value}):
+                cache = mod.NvmeMmapHostCache(
+                    num_slots,
+                    LAYERS,
+                    WIDTH,
+                    f"run{value}",
+                    cache_dir=self.tmp.name,
+                    evict_interval_bytes=0,
+                )
+            self.addCleanup(cache.destroy)
+            caches.append(cache)
+        self.assertEqual([cache._run_io for cache in caches], [False, True])
+        return caches
+
+    @staticmethod
+    def _file_bytes(cache):
+        return os.pread(cache._fd, cache._nbytes, 0)
+
+    def test_run_io_is_off_unless_set(self):
+        with patch.dict(os.environ):
+            os.environ.pop(mod.RUN_IO_ENV, None)
+            self.assertFalse(mod.run_io_enabled())
+            self.assertFalse(self.engine().cache._run_io)
+
+    def test_long_runs(self):
+        run = mod._MIN_RUN_ROWS
+        slots = np.concatenate(
+            [
+                np.arange(100, 100 + run),  # long
+                np.arange(50, 50 + run - 1),  # one row short
+                np.arange(300 + run, 300, -1),  # descending
+                np.arange(200, 200 + 2 * run),  # long
+                np.arange(-3, run),  # starts below the cache
+                np.arange(1000 - run, 1001),  # ends past it
+            ]
+        )
+        self.assertEqual(
+            mod._long_runs(slots, 1000), [(0, run), (3 * run - 1, 5 * run - 1)]
+        )
+        self.assertEqual(mod._long_runs(np.arange(run - 1), 1000), [])
+        self.assertEqual(mod._long_runs(np.arange(1000), 1000), [(0, 1000)])
+        self.assertEqual(mod._long_runs(np.arange(1000).reshape(2, 500), 1000), [])
+
+    def test_run_io_writes_and_holds_the_same_bytes(self):
+        """Runs of consecutive slots go through the file and the other rows
+        through the mapping: both leave the bytes the mapping alone leaves."""
+        plain, runs = self._run_io_caches()
+        rng = np.random.default_rng(0)
+        run = mod._MIN_RUN_ROWS
+        for trial in range(40):
+            # Runs of 1 to 4 * run slots, in any order, with stray slots between.
+            starts = rng.choice(4096 // (4 * run), size=12, replace=False) * 4 * run
+            slots = np.concatenate(
+                [np.arange(s, s + rng.integers(1, 4 * run + 1)) for s in starts]
+            )
+            if trial % 4 == 0:
+                slots = rng.permutation(slots)
+            slots = torch.from_numpy(slots)
+            rows = torch.from_numpy(
+                rng.integers(
+                    -(2**31), 2**31, size=(len(slots), LAYERS, WIDTH), dtype=np.int32
+                )
+            )
+            if trial % 5 == 0:
+                rows = rows[:, :1, :1].expand(-1, LAYERS, WIDTH)  # not contiguous
+            for cache in (plain, runs):
+                cache.write_rows(slots, rows)
+            if trial % 3 == 0:
+                for cache in (plain, runs):
+                    cache.evict_page_cache()
+            self.assertTrue(torch.equal(plain.buffer, runs.buffer))
+            self.assertEqual(self._file_bytes(plain), self._file_bytes(runs))
+            self.assertTrue(torch.equal(plain.read_rows(slots), rows))
+            self.assertTrue(torch.equal(runs.read_rows(slots), rows))
+
+            held = torch.from_numpy(rng.permutation(starts)[:6].repeat(3 * run))
+            held = held + torch.arange(3 * run).repeat(6)
+            if trial % 2:
+                held = held[torch.randperm(len(held))[: 2 * run]]
+            paths = [cache.hold_rows(held) for cache in (plain, runs)]
+            contents = [open(path, "rb").read() for path in paths]
+            self.assertEqual(contents[0], contents[1])
+            self.assertEqual(contents[0], plain.buffer[held].numpy().tobytes())
+
+    def test_run_io_takes_what_the_mapping_takes(self):
+        plain, runs = self._run_io_caches(num_slots=64)
+        run = mod._MIN_RUN_ROWS
+        rows = torch.arange(run, dtype=torch.int32)[:, None, None].expand(
+            -1, LAYERS, WIDTH
+        )
+        for cache in (plain, runs):
+            # One row for every slot is not the file's bytes: the mapping
+            # broadcasts it. It refuses rows of another type.
+            cache.write_rows(torch.arange(run), rows[3:4])
+            with self.assertRaisesRegex(RuntimeError, "dtypes match"):
+                cache.write_rows(torch.arange(run, 2 * run), rows.to(torch.int64))
+        self.assertEqual(runs.buffer[:run, 0, 0].tolist(), [3] * run)
+        self.assertEqual(int(runs.buffer[run:].abs().sum()), 0)
+        self.assertTrue(torch.equal(plain.buffer, runs.buffer))
+        for cache in (plain, runs):
+            # A slot outside the cache is no row of it, in a run or not.
+            with self.assertRaises(IndexError):
+                cache.write_rows(
+                    torch.cat([torch.arange(2 * run, 3 * run), torch.arange(60, 70)]),
+                    torch.ones((run + 10, LAYERS, WIDTH), dtype=torch.int32),
+                )
+            with self.assertRaises(IndexError):
+                cache.write_rows(
+                    torch.arange(60, 60 + run),
+                    torch.ones((run, LAYERS, WIDTH), dtype=torch.int32),
+                )
+            with self.assertRaises(IndexError):
+                cache.hold_rows(torch.arange(60, 60 + run))
+        self.assertEqual(os.fstat(runs._fd).st_size, runs._nbytes)
+
     def test_cache_counts_its_reads_and_writes(self):
         engine = self.engine()
         cache = engine.cache
