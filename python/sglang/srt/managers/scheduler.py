@@ -3991,8 +3991,10 @@ class Scheduler(
             or self.enable_session_radix_cache
             or self.is_hybrid_ssm
             or self.dllm_config is not None
-            # draft KV and bigram keys are not covered yet
-            or not self.spec_algorithm.is_none()
+            # A DSpark draft keeps one row per position, projected from the
+            # target's hidden state there, in the target's slots or a ring of
+            # its own request; other drafts and bigram keys are not covered yet
+            or not (self.spec_algorithm.is_none() or self.spec_algorithm.is_dspark())
             or self.disaggregation_mode != DisaggregationMode.NULL
             or get_disagg().language_only
             or get_disagg().encoder_only
