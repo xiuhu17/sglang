@@ -502,6 +502,23 @@ class TestIndexerTopkHold(unittest.TestCase):
                 None,
                 (42, 1 + 2),
             ),
+            "a stray row at the first slot of its run": (
+                torch.cat([long + 160, torch.tensor([160])]),
+                None,
+                (160, run),
+            ),
+            "a stray row at the last slot of its run": (
+                torch.cat([long + 180, torch.tensor([180 + run - 1])]),
+                None,
+                (180 + run - 1, run),
+            ),
+            "a stray row in the outer of two nested runs, after the inner": (
+                torch.cat(
+                    [torch.arange(3 * run) + 200, long + 204, torch.tensor([230])]
+                ),
+                None,
+                (230, 4 * run),
+            ),
             "a row counted from the end after its run": (
                 torch.cat([long + 256 - run, torch.tensor([-2, -200])]),
                 None,
@@ -519,6 +536,11 @@ class TestIndexerTopkHold(unittest.TestCase):
             ),
             "a stray slot past the end after a run": (
                 torch.cat([long + 128, torch.tensor([256])]),
+                IndexError,
+                None,
+            ),
+            "a stray slot one before the first counted from the end": (
+                torch.cat([long + 112, torch.tensor([-256 - 1])]),
                 IndexError,
                 None,
             ),
