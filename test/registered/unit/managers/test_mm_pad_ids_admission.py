@@ -440,6 +440,7 @@ class TestPadIdAdmission(CustomTestCase):
                 self.assertIsNone(req)
                 [turn] = scheduler.created
                 self.assertIs(turn.session, session)
+                self.assertEqual(turn.origin_input_ids, array("q", [2, 3, 9]))
 
     def test_turn_without_ids_keeps_the_error_of_its_session(self):
         for closing, error in ((None, "does not exist"), (True, "close was requested")):
