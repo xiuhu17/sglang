@@ -7,6 +7,7 @@ import unittest.mock
 from array import array
 from types import SimpleNamespace
 
+import msgspec
 import numpy as np
 import torch
 
@@ -545,7 +546,7 @@ class TestGraphForcedRoutes(CustomTestCase):
         batch = self.engine.forcing.build_batch(
             reqs=[req], prefix_lens=[0], extend_lens=[7]
         )
-        broken = msgspec.structs.replace(batch, routes=batch.routes[:, :1])
+        broken = msgspec.structs.replace(batch, routes=batch.routes[:3])
         with self.assertRaises(RuntimeError):
             self.graph.load(broken, num_tokens=7)
         self._assert_replays_as_eager(None, 0, 5)
