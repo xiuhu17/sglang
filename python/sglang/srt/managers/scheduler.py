@@ -4000,9 +4000,9 @@ class Scheduler(
 
         Sharing needs a cache that returns state only for whole pages matched
         token by token within one namespace, on a causal model. Only the plain
-        device radix tree is known to; everywhere else, None keeps each image
-        request in a namespace of its own. Depends on launch config alone, so
-        every rank agrees.
+        radix tree, alone or over a host tier, is known to; everywhere else,
+        None keeps each image request in a namespace of its own. Depends on
+        launch config alone, so every rank agrees.
         """
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -4012,9 +4012,11 @@ class Scheduler(
             or type(tree) is not UnifiedRadixCache
             or self.disable_radix_cache
             or tree.page_size != self.page_size
-            or tree.cache_controller is not None
+            # A host tier keeps a matched node's pages off the device and loads
+            # them back by node, so a hit is still the tree's match; a storage
+            # tier, which finds pages by hash, is not covered yet
+            or (tree.cache_controller is not None) != self.enable_hierarchical_cache
             or tree.uocr_doc_reuse is not None
-            or self.enable_hierarchical_cache
             or self.enable_hicache_storage
             or self.enable_unified_cache_external_linker
             or self.enable_session_radix_cache
@@ -4025,6 +4027,8 @@ class Scheduler(
             # its own request; other drafts and bigram keys are not covered yet
             or not (self.spec_algorithm.is_none() or self.spec_algorithm.is_dspark())
             or self.disaggregation_mode != DisaggregationMode.NULL
+            # a host that only buffers pages on their way to storage
+            or get_memory().hicache_host_memory_mode != "cache"
             or get_disagg().language_only
             or get_disagg().encoder_only
             or get_parallel().attn_cp_size > 1

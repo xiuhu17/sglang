@@ -33,7 +33,11 @@ from sglang.srt.managers.scheduler_components.request_list import (
     IndexedReqList,
     ListKind,
 )
-from sglang.srt.mem_cache.base_prefix_cache import InsertParams, MatchPrefixParams
+from sglang.srt.mem_cache.base_prefix_cache import (
+    EvictParams,
+    InsertParams,
+    MatchPrefixParams,
+)
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
 from sglang.srt.mem_cache.rust_tree_core.extension import bindings as rust_bindings
@@ -282,6 +286,127 @@ def test_image_crossing_a_page_is_bound_into_the_salt(backend, page_size, swa, o
     with_a = (3 * p + offset % p + 16) // p * p
     hits = [0, 0, with_a, with_a + p, 0]
     assert _both(backend, p, turns, swa=swa) == (hits, [0, 0, with_a, 0, 0])
+
+
+class _HostTier:
+    """A real tree whose one cached request was backed up and evicted to host.
+
+    The tree backs up, evicts, matches and plans every load itself. Only the
+    copier is a stand-in, since a real one needs CUDA: it hands out device
+    slots and records the host slots it was asked to bring back.
+    """
+
+    def __init__(self, backend, page_size, parts, binding, swa=False):
+        self.page_size = page_size if binding is SHARED else None
+        self.cache, self.allocator = _cache(backend, page_size, swa)
+        self.loaded = [], []
+        core = self.cache.tree_core
+        core.set_hicache_enabled()
+        core.has_swa_host_pool = swa
+        self.cache.cache_controller = SimpleNamespace(
+            load=self._load, write_policy="write_through"
+        )
+        self.cache.load_back_threshold = 0
+
+        req = _request(parts, page_size=self.page_size)
+        cached = len(req.origin_input_ids) // page_size * page_size
+        self.cache.insert(
+            InsertParams(key=_key(req, cached), value=_alloc(self.allocator, cached))
+        )
+        path = []
+        node = self.cache.match_prefix(MatchPrefixParams(key=_key(req))).best_match_node
+        while node != self.cache.root_node_handle():
+            path.insert(0, node)
+            node = core.get_parent_node_id(node)
+        # host slot of every cached token, in token order; a window row is
+        # named by its token's slot
+        self.host_slots = []
+        for node in path:
+            slots, window_transfers = core.build_backup_spec(node)
+            host_slots = slots + 10_000
+            for transfers in window_transfers.values():
+                for transfer in transfers:
+                    transfer.host_indices = transfer.device_indices + 10_000
+            core.commit_backup(node, host_slots, window_transfers)
+            core.mark_write_through_pending([node], node)
+            core.finish_write_through([node], node)
+            self.host_slots += host_slots.tolist()
+        evicted = self.cache.evict(EvictParams(num_tokens=cached))
+        assert evicted.num_tokens_evicted == cached
+        assert all(core.is_full_device_evicted(node) for node in path)
+
+    def _load(self, host_indices, node_id, extra_pools, on_allocated):
+        full = getattr(self.allocator, "full_attn_allocator", self.allocator)
+        device = full.alloc(host_indices.numel())
+        on_allocated(device)
+        window_slots = []
+        for transfer in extra_pools or ():
+            transfer.device_indices = self.allocator.swa_attn_allocator.alloc(
+                transfer.host_indices.numel()
+            )
+            window_slots += transfer.host_indices.tolist()
+        self.loaded = host_indices.tolist(), window_slots
+        return device
+
+    def hits(self, parts):
+        """(device, host) prefix-hit lengths of a request."""
+        req = _request(parts, page_size=self.page_size)
+        matched = self.cache.match_prefix(MatchPrefixParams(key=_key(req)))
+        return matched.device_prefix_len, matched.host_hit_length
+
+    def load_back(self, parts):
+        """Load a request's host hit as admission does: (KV, window) slots read."""
+        req = _request(parts, page_size=self.page_size)
+        matched = self.cache.match_prefix(MatchPrefixParams(key=_key(req)))
+        self.loaded = [], []
+        if matched.host_hit_length > 0:
+            assert self.cache.load_back(matched.best_match_node)
+        return self.loaded
+
+
+@tree
+@pytest.mark.parametrize(
+    "pages,offset,shared_pages",
+    [
+        (0, 0, 0),  # the image opens the prompt: another image shares nothing
+        (2, 0, 2),
+        (2, 5, 2),
+        (2, -2, 0),  # crosses a page: the salt names it, even the text is apart
+    ],
+)
+def test_host_tier_returns_an_image_page_only_to_its_image(
+    backend, page_size, swa, pages, offset, shared_pages
+):
+    """Pages evicted to host and loaded back hit like pages on the device."""
+    p = page_size
+    text = pages * p + offset
+    cached = (text + 3 * p + 9) // p * p
+    first = [text, ("A", p + 9), 2 * p]
+    same = first + [p]
+    other = [text, ("B", p + 9), 2 * p, p]
+    for binding, shared in ((SHARED, shared_pages * p), (LEGACY, 0)):
+        # another image comes first: it loads the pages before the image only
+        tier = _HostTier(backend, p, first, binding, swa)
+        before = tier.host_slots[:shared]
+        assert tier.hits(same) == (0, cached)
+        assert tier.hits(other) == (0, shared)
+        kv, window = tier.load_back(other)
+        assert kv == before and set(window) <= set(before)
+        assert tier.hits(other) == (shared, 0)
+        assert tier.hits(same) == (shared, cached - shared)
+        assert tier.load_back(same)[0] == tier.host_slots[shared:]
+        assert tier.hits(same) == (cached, 0)
+        assert tier.hits(other) == (shared, 0)
+
+        # the image comes back first: another image still misses from its page
+        tier = _HostTier(backend, p, first, binding, swa)
+        assert tier.load_back(same)[0] == tier.host_slots
+        assert tier.hits(same) == (cached, 0)
+        # under SWA the pages before it still have window rows on host
+        assert sum(tier.hits(other)) == shared
+        kv, window = tier.load_back(other)
+        assert kv == [] and set(window) <= set(before)
+        assert tier.hits(other) == (shared, 0)
 
 
 @pytest.mark.parametrize("backend", BACKENDS)
@@ -562,6 +687,10 @@ class _OtherRadixCache(UnifiedRadixCache):
     pass
 
 
+# a host tier is a launch flag and the controller it attaches to the tree
+_HOST_TIER = dict(cache_controller=object(), enable_hierarchical_cache=True)
+
+
 def _scheduler(
     page_size=16, tree_page_size=None, tree_type=UnifiedRadixCache, **overrides
 ):
@@ -616,6 +745,7 @@ def test_plain_radix_tree_shares_at_its_own_page_size():
         dict(uocr_doc_reuse=object()),
         dict(enable_hierarchical_cache=True),
         dict(enable_hicache_storage=True),
+        dict(**_HOST_TIER, enable_hicache_storage=True),
         dict(enable_unified_cache_external_linker=True),
         dict(enable_session_radix_cache=True),
         dict(is_hybrid_ssm=True),
@@ -623,10 +753,16 @@ def test_plain_radix_tree_shares_at_its_own_page_size():
         dict(disaggregation_mode=DisaggregationMode.PREFILL),
         dict(disaggregation_mode=DisaggregationMode.DECODE),
     ],
-    ids=lambda override: next(iter(override)),
+    ids=lambda override: "+".join(override),
 )
 def test_other_caches_keep_every_image_request_apart(override):
     assert _scheduler(**override)._mm_shared_cache_page_size() is None
+
+
+def test_host_tier_shares_like_the_device_tree():
+    scheduler = _scheduler(page_size=256, **_HOST_TIER)
+    with get_context().override_server_args():
+        assert scheduler._mm_shared_cache_page_size() == 256
 
 
 def test_dspark_draft_shares_like_no_draft():
@@ -653,6 +789,7 @@ def test_other_drafts_keep_every_image_request_apart(spec_algorithm):
 @pytest.mark.parametrize(
     "server_args",
     [
+        dict(hicache_host_memory_mode="buffer_only"),
         dict(language_only=True),
         dict(encoder_only=True),
         dict(attn_cp_size=2),
