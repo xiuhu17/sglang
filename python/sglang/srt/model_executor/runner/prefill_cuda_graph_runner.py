@@ -180,6 +180,10 @@ from sglang.srt.runtime_context import (
     get_schedule,
 )
 from sglang.srt.speculative.eagle_utils import get_draft_input_from_target_hidden_dim
+from sglang.srt.state_capturer.routed_experts_forcing import (
+    GraphForcedRoutes,
+    create_graph_forced_routes,
+)
 from sglang.srt.utils import (
     get_available_gpu_memory,
     is_cuda,
@@ -356,6 +360,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
     _dcp_extend_active = False
     _kimi_k31_rocm_bcg = False
     dllm_attention = None
+    # Routed-experts forcing: the rows the captured gates force, so that an
+    # extend with forced rows can replay the graph; None if those run eagerly.
+    forced_routes: Optional[GraphForcedRoutes] = None
 
     @property
     def _attn_backend_is_dsa(self) -> bool:
@@ -774,6 +781,15 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 max_req_slots=self._capture_req_slots,
             )
 
+        # Only the breakable backend's body is captured and replayed with them.
+        if (
+            isinstance(self.backend, BreakableCudaGraphBackend)
+            and not model_runner.is_draft_worker
+        ):
+            self.forced_routes = create_graph_forced_routes(
+                max_tokens=self.max_num_tokens, device=self.device
+            )
+
         # --- capture --------------------------------------------------
         self.device_module.synchronize()
         get_parallel().tp_group.barrier()
@@ -944,6 +960,11 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         ):
             yield
 
+    def _forced_routes_forward(self, num_tokens: int, *, capture: bool):
+        if self.forced_routes is None:
+            return nullcontext()
+        return self.forced_routes.forward(num_tokens, capture=capture)
+
     @torch.no_grad()
     def _run_forward(self, forward_batch: ForwardBatch, num_tokens: int):
         """Run forward inside the prefill set_tc_piecewise_forward_context.
@@ -972,7 +993,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         )
         set_is_extend_in_batch(False)
 
-        with self._prefill_forward_context(forward_batch):
+        with (
+            self._prefill_forward_context(forward_batch),
+            self._forced_routes_forward(num_tokens, capture=True),
+        ):
             pp_proxy_tensors = self._capture_pp_proxy_tensors(num_tokens)
             if self._uses_eager_prefill_tail():
                 # BCG / Full: capture the transformer body only.
@@ -2425,10 +2449,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 "input_embeds": static_forward_batch.input_embeds,
             }
         try:
-            with self._prefill_forward_context(
-                static_forward_batch,
-                num_tokens=static_num_tokens,
-                raw_num_tokens=raw_num_tokens,
+            with (
+                self._prefill_forward_context(
+                    static_forward_batch,
+                    num_tokens=static_num_tokens,
+                    raw_num_tokens=raw_num_tokens,
+                ),
+                self._forced_routes_forward(static_num_tokens, capture=False),
             ):
                 return self.model_runner.model.forward(
                     tail_batch.input_ids,
@@ -2545,6 +2572,10 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             # ModelRunnerOutput.graph_num_tokens.
             self.last_replay_num_tokens = static_num_tokens
             raw_num_tokens = self.raw_num_tokens
+            if self.forced_routes is not None:
+                self.forced_routes.load(
+                    forward_batch.forced_routes, num_tokens=raw_num_tokens
+                )
             shape_key = self._shape_key(static_num_tokens, forward_batch)
             # The only variants this runner records are chunked-prefix ones.
             if shape_key.variant_label is not None:

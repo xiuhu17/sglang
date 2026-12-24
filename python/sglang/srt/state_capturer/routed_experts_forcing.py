@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _FUSED_FORCED_ROUTING: bool = envs.SGLANG_OPT_FUSED_FORCED_ROUTING.get()
+_PREFILL_GRAPH_FORCED_ROUTING: bool = envs.SGLANG_OPT_PREFILL_GRAPH_FORCED_ROUTING.get()
 _CAPABILITY_VERSION = 1
 # Refusal reason codes: a refusal's message is "<code>: <detail>", and
 # meta_info["routed_experts_forcing"]["refused"] carries the code.
@@ -341,6 +342,67 @@ def forcing_forward(batch: ForcingBatch, *, device) -> Iterator[None]:
     with get_forward().scoped(routed_experts_forced=forced):
         yield
     forced.check_every_layer_forced()
+
+
+def create_graph_forced_routes(
+    *, max_tokens: int, device
+) -> Optional[GraphForcedRoutes]:
+    """The forced rows for a prefill graph of up to ``max_tokens`` token rows to
+    capture; None if its forced extends run eagerly."""
+    forcing = get_global_routed_experts_forcing()
+    if forcing is None or not _PREFILL_GRAPH_FORCED_ROUTING:
+        return None
+    return GraphForcedRoutes(forcing=forcing, max_tokens=max_tokens, device=device)
+
+
+class GraphForcedRoutes:
+    """The forced rows a captured prefill graph reads.
+
+    The graph records the gates' forcing on these buffers; each replay loads its
+    extend's rows into them, and the rows it does not force are masked off.
+    """
+
+    def __init__(self, *, forcing: RoutedExpertsForcing, max_tokens: int, device):
+        layout = forcing.layout
+        self._mask = torch.zeros(max_tokens, dtype=torch.bool, device=device)
+        self._routes = torch.zeros(
+            (max_tokens, len(layout.moe_layer_ids), layout.top_k),
+            dtype=torch.int32,
+            device=device,
+        )
+        self._layer_ordinals = forcing.layer_ordinals
+        # Rows past this one are masked off.
+        self._loaded_rows = 0
+
+    def load(self, batch: Optional[ForcingBatch], *, num_tokens: int) -> None:
+        """Before a replay of an extend of ``num_tokens`` token rows."""
+        rows = 0
+        if batch is not None:
+            rows = batch.mask.shape[0]
+            if rows != num_tokens:
+                raise ValueError(f"{num_tokens} rows but {rows} forcing rows")
+            self._mask[:rows].copy_(batch.mask, non_blocking=True)
+            self._routes[:rows].copy_(
+                batch.routes.to(self._routes.device, non_blocking=True)
+            )
+        if self._loaded_rows > rows:
+            self._mask[rows : self._loaded_rows].zero_()
+        self._loaded_rows = rows
+
+    @contextlib.contextmanager
+    def forward(self, num_tokens: int, *, capture: bool) -> Iterator[None]:
+        """Expose the first ``num_tokens`` rows to every MoE gate of a capture or
+        of a replay, whose eager breaks run their gates again."""
+        forced = _ForcedForward(
+            batch=ForcingBatch(
+                mask=self._mask[:num_tokens], routes=self._routes[:num_tokens]
+            ),
+            layer_ordinals=self._layer_ordinals,
+        )
+        with get_forward().scoped(routed_experts_forced=forced):
+            yield
+        if capture:
+            forced.check_every_layer_forced()
 
 
 class _ForcedForward:

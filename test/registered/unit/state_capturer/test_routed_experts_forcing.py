@@ -3,6 +3,7 @@
 import contextlib
 import tempfile
 import unittest
+import unittest.mock
 from array import array
 from types import SimpleNamespace
 
@@ -23,11 +24,13 @@ from sglang.srt.state_capturer.routed_experts_forcing import (
     REFUSED_DISABLED,
     REFUSED_NO_RETURN_ROUTED_EXPERTS,
     REFUSED_ROUTES_MISSING,
+    GraphForcedRoutes,
     RoutedExpertsForcing,
     _forced_routing_weights,
     _warn_fused_forced_routing_uncovered,
     admit_forcing_request,
     apply_forced_routing,
+    create_graph_forced_routes,
     forcing_forward,
     gate_mirror_problem,
     set_global_routed_experts_forcing,
@@ -410,6 +413,163 @@ class TestRoutedExpertsForcing(CustomTestCase):
                     topk_config=GATE,
                     packed=False,
                 )
+
+
+class TestGraphForcedRoutes(CustomTestCase):
+    """A prefill graph's forcing: gates recorded once on static rows, which every
+    replay loads. ``_captured`` stands for the graph: the gates of a padded forward
+    of BUCKET rows, reading the rows through the object they were recorded with."""
+
+    BUCKET = 8
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+        self.engine = _Engine()
+        set_global_routed_experts_forcing(self.engine.forcing)
+        self.graph = GraphForcedRoutes(
+            forcing=self.engine.forcing, max_tokens=12, device="cpu"
+        )
+        with self.graph.forward(self.BUCKET, capture=True):
+            self.forced = get_forward().routed_experts_forced
+            self._captured(0)
+
+    def _captured(self, start):
+        """The gates of positions [start, start + BUCKET), as the graph replays them."""
+        rows = []
+        for layer in LAYOUT.moe_layer_ids:
+            ids, weights, logits = self.engine.gate(
+                torch.arange(start, start + self.BUCKET), layer
+            )
+            rows.append(
+                self.forced.force_routing(
+                    topk_ids=ids,
+                    topk_weights=weights,
+                    router_logits=logits,
+                    layer_id=layer,
+                    topk_config=GATE,
+                    packed=False,
+                )
+            )
+        return rows
+
+    def _eager(self, batch, start, num_tokens):
+        rows = []
+        with forcing_forward(batch, device="cpu"):
+            for layer in LAYOUT.moe_layer_ids:
+                ids, weights, logits = self.engine.gate(
+                    torch.arange(start, start + num_tokens), layer
+                )
+                rows.append(
+                    get_forward().routed_experts_forced.force_routing(
+                        topk_ids=ids,
+                        topk_weights=weights,
+                        router_logits=logits,
+                        layer_id=layer,
+                        topk_config=GATE,
+                        packed=False,
+                    )
+                )
+        return rows
+
+    def _held_request(self, held_rows):
+        """A request that holds rows of other experts than the gate's for its
+        first ``held_rows`` positions."""
+        req, _ = self.engine.request("s", list(range(1, 12)), force_len=0)
+        routes = np.stack(
+            [
+                self.engine.gate(torch.arange(held_rows), layer, version=7)[0].numpy()
+                for layer in LAYOUT.moe_layer_ids
+            ],
+            1,
+        ).astype(np.uint8)
+        state = req.routed_experts_forcing_state
+        state.held = state.held.extended(RouteSegment(start=0, routes=routes))
+        return req
+
+    def _assert_replays_as_eager(self, batch, start, num_tokens):
+        self.graph.load(batch, num_tokens=num_tokens)
+        replayed = self._captured(start)
+        own = [
+            self.engine.gate(torch.arange(start, start + self.BUCKET), layer)[:2]
+            for layer in LAYOUT.moe_layer_ids
+        ]
+        if batch is None:
+            expected = [(ids[:num_tokens], w[:num_tokens]) for ids, w in own]
+        else:
+            expected = self._eager(batch, start, num_tokens)
+        for (ids, weights), (eager_ids, eager_weights), (own_ids, own_weights) in zip(
+            replayed, expected, own, strict=True
+        ):
+            self.assertTrue(torch.equal(ids[:num_tokens], eager_ids))
+            self.assertTrue(torch.equal(weights[:num_tokens], eager_weights))
+            # The padded rows are never forced.
+            self.assertTrue(torch.equal(ids[num_tokens:], own_ids[num_tokens:]))
+            self.assertTrue(torch.equal(weights[num_tokens:], own_weights[num_tokens:]))
+
+    def test_every_replay_forces_its_own_rows(self):
+        """Replays of one captured graph, each after loading its extend: a forced
+        extend, a shorter one, an unforced one. Each routes as its eager forward."""
+        forcing = self.engine.forcing
+        req = self._held_request(6)
+        full = forcing.build_batch(reqs=[req], prefix_lens=[0], extend_lens=[7])
+        self.assertEqual(full.mask.tolist(), [True] * 6 + [False])
+        self._assert_replays_as_eager(full, 0, 7)
+        changed = [
+            int((ids[:6] != self.engine.gate(torch.arange(6), layer)[0]).any(-1).sum())
+            for layer, (ids, _) in zip(LAYOUT.moe_layer_ids, self._captured(0))
+        ]
+        self.assertGreater(min(changed), 0)  # the held rows are not the gate's own
+
+        # Positions [4, 7): rows 0 and 1 are forced, and row 2 on, which the
+        # replay before forced, no longer is.
+        short = forcing.build_batch(reqs=[req], prefix_lens=[4], extend_lens=[3])
+        self.assertEqual(short.mask.tolist(), [True, True, False])
+        self._assert_replays_as_eager(short, 4, 3)
+
+        self._assert_replays_as_eager(None, 0, 5)
+        self._assert_replays_as_eager(full, 0, 7)
+
+    def test_load_refuses_rows_of_another_extend(self):
+        req = self._held_request(6)
+        batch = self.engine.forcing.build_batch(
+            reqs=[req], prefix_lens=[0], extend_lens=[7]
+        )
+        with self.assertRaisesRegex(ValueError, "6 rows but 7 forcing rows"):
+            self.graph.load(batch, num_tokens=6)
+
+    def test_capture_requires_every_gate(self):
+        """A capture whose forward did not force every MoE layer raises; a replay,
+        whose captured gates do not run again, does not."""
+        ids, weights, logits = self.engine.gate(torch.arange(self.BUCKET), layer=1)
+
+        def forward(capture):
+            with self.graph.forward(self.BUCKET, capture=capture):
+                get_forward().routed_experts_forced.force_routing(
+                    topk_ids=ids,
+                    topk_weights=weights,
+                    router_logits=logits,
+                    layer_id=1,
+                    topk_config=GATE,
+                    packed=False,
+                )
+
+        with self.assertRaisesRegex(RuntimeError, r"MoE layers \[2\]"):
+            forward(capture=True)
+        forward(capture=False)
+        self.assertIsNone(get_forward().routed_experts_forced)
+
+    def test_created_only_under_its_flag(self):
+        module = "sglang.srt.state_capturer.routed_experts_forcing"
+        flag = f"{module}._PREFILL_GRAPH_FORCED_ROUTING"
+        self.assertIsNone(create_graph_forced_routes(max_tokens=8, device="cpu"))
+        with unittest.mock.patch(flag, True):
+            self.assertIsInstance(
+                create_graph_forced_routes(max_tokens=8, device="cpu"),
+                GraphForcedRoutes,
+            )
+            set_global_routed_experts_forcing(None)
+            self.assertIsNone(create_graph_forced_routes(max_tokens=8, device="cpu"))
 
 
 class TestCreate(CustomTestCase):

@@ -1719,6 +1719,10 @@ class Envs:
     # in one launch (kernels/ops/moe/moe_forced_route.py) instead of the eager
     # reference. A replaced row's weights then match the reference's to rounding.
     SGLANG_OPT_FUSED_FORCED_ROUTING = EnvBool(False)
+    # Routed-experts forcing: capture the breakable prefill CUDA graph with the
+    # gates' forcing, reading the forced rows from static buffers, so that an
+    # extend with forced rows replays the graph instead of running eagerly.
+    SGLANG_OPT_PREFILL_GRAPH_FORCED_ROUTING = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing
