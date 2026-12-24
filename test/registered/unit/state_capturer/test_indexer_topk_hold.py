@@ -430,6 +430,29 @@ class TestIndexerTopkHold(unittest.TestCase):
             self.assertEqual(contents[0], contents[1])
             self.assertEqual(contents[0], plain.buffer[held].numpy().tobytes())
 
+    def test_run_io_holds_the_rows_around_runs(self):
+        """Stray slots before, between and after runs are held in their place."""
+        plain, runs = self._run_io_caches(num_slots=256)
+        run = mod._MIN_RUN_ROWS
+        rows = torch.arange(256 * LAYERS * WIDTH, dtype=torch.int32)
+        rows = rows.view(256, LAYERS, WIDTH)
+        long = torch.arange(run)
+        held = torch.cat(
+            [
+                torch.tensor([200, 7]),
+                long + 32,
+                torch.tensor([255, 3, 90]),
+                long + 100,
+                torch.arange(2 * run) + 150,
+                torch.tensor([0]),
+            ]
+        )
+        self.assertEqual(len(mod._long_runs(held.numpy(), 256)), 3)
+        for cache in (plain, runs):
+            cache.write_rows(torch.arange(256), rows)
+            with open(cache.hold_rows(held), "rb") as f:
+                self.assertEqual(f.read(), rows[held].numpy().tobytes())
+
     def test_run_io_takes_what_the_mapping_takes(self):
         plain, runs = self._run_io_caches(num_slots=64)
         run = mod._MIN_RUN_ROWS
