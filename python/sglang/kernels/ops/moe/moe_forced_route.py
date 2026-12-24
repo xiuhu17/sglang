@@ -19,9 +19,11 @@ from triton.language.extra import libdevice
 
 # The gates whose weights depend only on the chosen experts' own logits.
 _SCORING_FUNC_MAP = {"sigmoid": 0, "sqrtsoftplus": 1}
-# The ones ``covered`` hands to the kernel. On a B200 a replaced sigmoid row's
-# weights are up to 29 fp32 steps from the eager ones (sqrtsoftplus: 5), so
-# sigmoid gates keep the eager path.
+# The ones ``covered`` hands to the kernel. ``tl.sigmoid`` lowers the fp32 exp
+# to ``x * log2(e)`` and an approximate ``ex2`` where ``torch.sigmoid`` takes
+# the exact one, so a replaced sigmoid row's weights drift from the eager ones
+# as ``|logit|`` grows: up to 29 fp32 steps measured (sqrtsoftplus, on
+# ``libdevice.exp``: 5). Sigmoid gates therefore keep the eager path.
 _COVERED_SCORING_FUNCS = ("sqrtsoftplus",)
 _LOGIT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _BLOCK_M = 16
