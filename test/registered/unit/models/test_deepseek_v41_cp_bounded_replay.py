@@ -422,6 +422,7 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
                 enable_prefill_cp=True,
                 attn_cp_size=4,
                 enable_routed_experts_forcing=False,
+                enable_return_routed_experts=False,
                 enable_return_indexer_topk=False,
             )
             with (
@@ -448,6 +449,78 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
                         ValueError, "prefill CP with the prefill CUDA graph"
                     ):
                         deepseek_v4_hook.validate_deepseek_v41_features(object())
+
+    def test_returned_captures_reject_the_replay_and_turn_its_default_off(self):
+        captures = {
+            "enable_return_routed_experts": "returning routed experts",
+            "enable_return_indexer_topk": "returning the indexer top-k",
+        }
+        for returned in (None, *captures):
+            for requested in (True, None, False):
+                cfg = SimpleNamespace(
+                    enable_encoder_swa_bounded_replay=False,
+                    dsv4_attn_backend="auto",
+                    cuda_graph_config=SimpleNamespace(
+                        prefill=SimpleNamespace(backend=Backend.DISABLED)
+                    ),
+                    enable_hisparse=False,
+                    enable_two_batch_overlap=False,
+                    pp_size=1,
+                    speculative_algorithm=None,
+                    disaggregation_mode="null",
+                    enable_decoder_swa_bounded_replay=requested,
+                    enable_prefill_cp=False,
+                    attn_cp_size=1,
+                    dcp_size=1,
+                    enable_return_hidden_states=False,
+                    enable_routed_experts_forcing=False,
+                    **{field: field == returned for field in captures},
+                )
+                with (
+                    self.subTest(returned=returned, requested=requested),
+                    mock.patch.object(
+                        deepseek_v4_hook, "resolving_view", return_value=cfg
+                    ),
+                    mock.patch.object(
+                        deepseek_v4_hook,
+                        "model_config_of",
+                        return_value=SimpleNamespace(
+                            hf_config=SimpleNamespace(model_type="deepseek_v41")
+                        ),
+                    ),
+                    mock.patch(
+                        "sglang.srt.layers.attention.dsv4.unified_kv_gate.is_unified_kv_triton",
+                        return_value=False,
+                    ),
+                    mock.patch.object(
+                        deepseek_v4_hook, "attn_dp_enabled_of", return_value=False
+                    ),
+                    mock.patch.object(
+                        deepseek_v4_hook,
+                        "get_platform",
+                        return_value=SimpleNamespace(is_cuda=True, is_hip=False),
+                    ),
+                    mock.patch.object(
+                        deepseek_v4_hook, "declare_resolution"
+                    ) as resolve,
+                ):
+                    server_args = object()
+                    if requested and returned:
+                        with self.assertRaisesRegex(
+                            ValueError,
+                            f"cannot be combined with {captures[returned]} yet",
+                        ):
+                            deepseek_v4_hook.validate_deepseek_v41_features(server_args)
+                        continue
+                    deepseek_v4_hook.validate_deepseek_v41_features(server_args)
+                    if requested is not None:
+                        resolve.assert_not_called()
+                    else:
+                        resolve.assert_called_once_with(
+                            server_args,
+                            "validate_deepseek_v41_features",
+                            enable_decoder_swa_bounded_replay=returned is None,
+                        )
 
 
 if __name__ == "__main__":

@@ -343,15 +343,38 @@ class TestBoundedReplayGate(CustomTestCase):
             self._resolve(True, **forced)
         # Either alone forces no indexer rows.
         self.assertIs(self._resolve(None, enable_routed_experts_forcing=True), True)
-        self.assertIs(self._resolve(None, enable_return_indexer_topk=True), True)
+        # A returned top-k still turns the replay off: its capturer writes a layer's
+        # rows from row 0 on, where the late layers' tail rows do not belong.
+        self.assertIs(self._resolve(None, enable_return_indexer_topk=True), False)
+        with self.assertRaisesRegex(ValueError, "with returning the indexer top-k"):
+            self._resolve(True, enable_return_indexer_topk=True)
 
     @override_platform(is_cuda=False, is_hip=True)
     def test_other_platforms_force_no_indexer_rows(self):
         forced = dict(
             enable_routed_experts_forcing=True, enable_return_indexer_topk=True
         )
-        self.assertIs(self._resolve(None, **forced), True)
-        self.assertIs(self._resolve(True, **forced), True)
+        # No forced indexer rows here: the returned top-k is what the replay rejects.
+        self.assertIs(self._resolve(None, **forced), False)
+        with self.assertRaisesRegex(ValueError, "with returning the indexer top-k"):
+            self._resolve(True, **forced)
+        self.assertIs(self._resolve(None, enable_routed_experts_forcing=True), True)
+        self.assertIs(self._resolve(True, enable_routed_experts_forcing=True), True)
+
+    @override_platform(is_cuda=True, is_hip=False)
+    def test_returned_routes_turn_bounded_replay_off(self):
+        # What the engine of an RL rollout returns, without and with forcing.
+        for fields in (
+            dict(enable_return_routed_experts=True),
+            dict(enable_return_routed_experts=True, enable_routed_experts_forcing=True),
+        ):
+            with self.subTest(**fields):
+                self.assertIs(self._resolve(None, **fields), False)
+                self.assertIs(self._resolve(False, **fields), False)
+                with self.assertRaisesRegex(
+                    ValueError, "with returning routed experts"
+                ):
+                    self._resolve(True, **fields)
 
 
 if __name__ == "__main__":
