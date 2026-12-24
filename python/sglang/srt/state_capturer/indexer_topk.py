@@ -90,6 +90,15 @@ def _long_runs(slots: np.ndarray, num_slots: int) -> list[tuple[int, int]]:
     return list(zip(begins[long].tolist(), ends[long].tolist()))
 
 
+def _lists_slots(slots: torch.Tensor) -> bool:
+    """Whether ``slots`` names its slots one by one, not with a mask."""
+    return (
+        slots.ndim == 1
+        and slots.dtype in (torch.int32, torch.int64)
+        and slots.device.type == "cpu"
+    )
+
+
 def _pwrite_all(fd: int, data: np.ndarray, offset: int) -> None:
     view = memoryview(np.ascontiguousarray(data)).cast("B")
     while view:
@@ -313,26 +322,41 @@ class NvmeMmapHostCache(BaseHostCache):
     def _write_runs(self, slots: torch.Tensor, rows: torch.Tensor) -> bool:
         """Write the rows of the long runs of ``slots`` to the file, whose pages
         the mapping shares, and the other rows through the mapping; False, with
-        nothing written, if there is no such run or the rows are not the file's
-        bytes as they are."""
+        nothing written, if there is no such run, the rows are not the file's
+        bytes as they are, or the order of the writes shows in the result."""
         if (
             not self._run_io
             or self._fd < 0
+            or not _lists_slots(slots)
             or rows.dtype != self.buffer.dtype
             or rows.shape != (slots.numel(), *self.buffer.shape[1:])
             or rows.device.type != "cpu"
-            or slots.device.type != "cpu"
         ):
             return False
         slots_np = slots.numpy()
-        runs = _long_runs(slots_np, self.num_tokens)
+        num_slots = self.num_tokens
+        runs = _long_runs(slots_np, num_slots)
         if not runs:
             return False
         rest = np.ones(slots_np.size, dtype=bool)
         for begin, end in runs:
             rest[begin:end] = False
         if rest.any():
-            # First: a slot outside the cache raises here, as without the runs.
+            others = slots_np[rest]
+            # The mapping takes all of a call that it raises on part way, and of
+            # one that writes a slot of a run again, where the later row stays.
+            if others.min() < -num_slots or others.max() >= num_slots:
+                return False
+            others = np.where(others < 0, others + num_slots, others)
+            firsts = np.array([int(slots_np[begin]) for begin, _ in runs])
+            order = np.argsort(firsts)
+            firsts = firsts[order]
+            lasts = firsts + np.array([end - begin for begin, end in runs])[order]
+            # Of the runs that start at or before a slot, the furthest end.
+            lasts = np.maximum.accumulate(lasts)
+            run = np.searchsorted(firsts, others, side="right") - 1
+            if np.any((run >= 0) & (others < lasts[run])):
+                return False
             keep = torch.from_numpy(rest)
             self.buffer[slots[keep]] = rows[keep]
         rows_np = rows.numpy()
@@ -345,7 +369,7 @@ class NvmeMmapHostCache(BaseHostCache):
         """Write the rows of ``cache_pool_idx`` to ``f`` in order: a long run
         from the mapping as it is, and the rows between runs gathered."""
         runs = []
-        if self._run_io and self._fd >= 0:
+        if self._run_io and self._fd >= 0 and _lists_slots(cache_pool_idx):
             runs = _long_runs(cache_pool_idx.numpy(), self.num_tokens)
         done = 0
         for begin, end in runs:

@@ -484,6 +484,73 @@ class TestIndexerTopkHold(unittest.TestCase):
                 cache.hold_rows(torch.arange(60, 60 + run))
         self.assertEqual(os.fstat(runs._fd).st_size, runs._nbytes)
 
+    def test_run_io_leaves_the_order_of_writes_to_the_mapping(self):
+        """A slot written twice keeps its later row, a slot outside the cache
+        raises after the same writes, and a mask is no list of slots."""
+        plain, runs = self._run_io_caches(num_slots=256)
+        run = mod._MIN_RUN_ROWS
+        long = torch.arange(run)
+        # The slots, the error, and a slot with the row of the call it keeps.
+        cases = {
+            "a stray row after its run": (
+                torch.cat([long + 8, torch.tensor([10])]),
+                None,
+                (10, run),
+            ),
+            "a stray row before its run": (
+                torch.cat([torch.tensor([42]), long + 40]),
+                None,
+                (42, 1 + 2),
+            ),
+            "a row counted from the end after its run": (
+                torch.cat([long + 256 - run, torch.tensor([-2, -200])]),
+                None,
+                (254, run),
+            ),
+            "two runs over the same slots": (
+                torch.cat([long + 72, long + 64]),
+                None,
+                (72, run + 8),
+            ),
+            "a run past the end after a run": (
+                torch.cat([long + 96, long + 250]),
+                IndexError,
+                None,
+            ),
+            "a stray slot past the end after a run": (
+                torch.cat([long + 128, torch.tensor([256])]),
+                IndexError,
+                None,
+            ),
+            "a mask of every slot": (
+                torch.ones(256, dtype=torch.bool),
+                None,
+                (200, 200),
+            ),
+        }
+        for number, (name, (slots, error, kept)) in enumerate(cases.items()):
+            num_rows = int(slots.sum()) if slots.dtype == torch.bool else len(slots)
+            rows = 1000 * (number + 1) + torch.arange(num_rows, dtype=torch.int32)
+            rows = rows[:, None, None].expand(-1, LAYERS, WIDTH)
+            for cache in (plain, runs):
+                with self.subTest(name, cache=cache.name):
+                    if error is None:
+                        cache.write_rows(slots, rows)
+                    else:
+                        with self.assertRaises(error):
+                            cache.write_rows(slots, rows)
+            with self.subTest(name):
+                self.assertTrue(torch.equal(plain.buffer, runs.buffer))
+                self.assertEqual(self._file_bytes(plain), self._file_bytes(runs))
+                if kept is not None:
+                    self.assertEqual(
+                        int(runs.buffer[kept[0], 0, 0]), int(rows[kept[1], 0, 0])
+                    )
+        for cache in (plain, runs):
+            # ``index_select`` takes no mask, with runs or without.
+            with self.assertRaises((IndexError, RuntimeError)):
+                cache.hold_rows(torch.ones(256, dtype=torch.bool))
+
     def test_cache_counts_its_reads_and_writes(self):
         engine = self.engine()
         cache = engine.cache
