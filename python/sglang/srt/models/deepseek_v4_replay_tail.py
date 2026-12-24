@@ -62,7 +62,7 @@ from sglang.srt.models.deepseek_common.decoder_swa_bounded_replay import (
     exit_late_layer_dp,
 )
 from sglang.srt.models.deepseek_v4_mhc import HcState
-from sglang.srt.runtime_context import get_flags, get_parallel
+from sglang.srt.runtime_context import get_flags, get_parallel, get_schedule
 from sglang.srt.utils import is_cuda
 
 if TYPE_CHECKING:
@@ -166,8 +166,19 @@ class DecoderReplayTail:
             and not envs.SGLANG_ENABLE_GRAPH_POOL_BORROW.get()
         ):
             return None
-        from sglang.srt.layers.attention.deepseek_v4_backend import SWA_WINDOW
+        from sglang.srt.layers.attention.deepseek_v4_backend import (
+            SWA_WINDOW,
+            decoder_replay_tail_rows,
+        )
 
+        tail_scale = decoder_replay_tail_rows() // SWA_WINDOW
+        if tail_scale > 1:
+            # The graphs stay within one prefill chunk, the row count
+            # RowBucketGraphRunner.ready waits for.
+            chunk = get_schedule().chunked_prefill_size
+            max_rows = min(
+                max_rows * tail_scale, chunk if chunk and chunk > 0 else 8192
+            )
         return cls(
             model=model,
             layer_ids=range(model.late_layer_start, model.end_layer),

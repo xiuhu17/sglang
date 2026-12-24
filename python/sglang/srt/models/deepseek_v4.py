@@ -4057,7 +4057,8 @@ class DeepseekV4Model(nn.Module):
         self.dspark_layers_to_capture: Optional[List[int]] = None
 
         # Decoder SWA bounded replay: layers from late_layer_start on run over each
-        # request's last SWA_WINDOW extend tokens only.
+        # request's last extend tokens only (SWA_WINDOW of them, or
+        # SGLANG_DSV4_DECODER_REPLAY_TAIL_ROWS).
         self.late_layer_start: Optional[int] = None
         # The tail starts at the last kv_source layer, whose compressed KV is first
         # written for every row (DeepseekV4AttnBackend.write_tail_source_kv).

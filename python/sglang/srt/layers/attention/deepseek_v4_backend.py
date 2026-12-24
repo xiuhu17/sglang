@@ -174,6 +174,16 @@ logger = logging.getLogger(__name__)
 
 SWA_WINDOW = 128
 DEFAULT_INDEX_TOPK = 512
+
+
+def decoder_replay_tail_rows() -> int:
+    """Rows at the end of an extend the late layers run under decoder SWA bounded
+    replay."""
+    rows = envs.SGLANG_DSV4_DECODER_REPLAY_TAIL_ROWS.get()
+    assert rows >= SWA_WINDOW and rows % SWA_WINDOW == 0, rows
+    return rows
+
+
 PAGE_INDEX_ALIGNED_SIZE = 64
 DSV4_CUTEDSL_H16_PREFILL_BACKEND = "cutedsl_h16"
 
@@ -1107,7 +1117,7 @@ def late_layer_num_tokens(forward_batch: ForwardBatch, *, dspark: bool) -> int:
     whole_extend = late_layer_whole_extend(forward_batch, dspark=dspark)
     return sum(
         late_layer_tail_lens(
-            forward_batch.extend_seq_lens_cpu, SWA_WINDOW, whole_extend
+            forward_batch.extend_seq_lens_cpu, decoder_replay_tail_rows(), whole_extend
         )
     )
 
@@ -1917,18 +1927,18 @@ class DeepseekV4AttnBackend(
         self, extend_lens: List[int], whole_extend: Optional[List[bool]]
     ) -> bool:
         tail_lens = late_layer_tail_lens(
-            [int(n) for n in extend_lens], SWA_WINDOW, whole_extend
+            [int(n) for n in extend_lens], decoder_replay_tail_rows(), whole_extend
         )
         return sum(tail_lens) <= self._prefill_graph_tail_capacity()
 
     def _prefill_graph_tail_capacity(self) -> int:
         """Rows the late layers run over inside the prefill CUDA graph: every
-        request's SWA_WINDOW tail at the request cap, so one capture fits any batch."""
+        request's tail at the request cap, so one capture fits any batch."""
         if self._bcg_tail_capacity is None:
             max_reqs = self.model_runner.server_args.max_running_requests
             if not max_reqs:
                 max_reqs = int(self.model_runner.req_to_token_pool.size)
-            self._bcg_tail_capacity = int(max_reqs) * SWA_WINDOW
+            self._bcg_tail_capacity = int(max_reqs) * decoder_replay_tail_rows()
         return self._bcg_tail_capacity
 
     def _prefill_graph_tail_block_rows(self, forward_batch: ForwardBatch) -> int:
@@ -1974,7 +1984,7 @@ class DeepseekV4AttnBackend(
         token_indices, tail_lens_cpu, swa_replay_start = late_layer_tail_layout(
             extend_lens_cpu=extend_lens_cpu,
             seq_lens_cpu=seq_lens_cpu.tolist(),
-            tail_len=SWA_WINDOW,
+            tail_len=decoder_replay_tail_rows(),
             device=device,
             whole_extend=late_layer_whole_extend(
                 forward_batch, dspark=self.model_runner.spec_algorithm.is_dspark()
