@@ -12,7 +12,7 @@ from sglang.srt.managers.auxiliary_output import CompositeHostAuxiliaryOutput
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner, ModelRunnerOutput
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -89,9 +89,10 @@ def test_tp_worker_attaches_observer_output_to_the_result(has_observer, can_run_
         sample=Mock(return_value=torch.tensor([3])),
         _elastic_cuda_graph_enabled=Mock(return_value=False),
     )
-    batch = SimpleNamespace(hicache_consumer_index=0)
+    batch = SimpleNamespace(hicache_consumer_index=0, forward_mode=ForwardMode.DECODE)
     forward_batch = SimpleNamespace(
         is_prefill_only=False,
+        forward_mode=ForwardMode.DECODE,
         apply_deprecated_skip_attn_backend_init=Mock(),
     )
 

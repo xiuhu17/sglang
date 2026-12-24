@@ -8,6 +8,7 @@ import torch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
 from sglang.srt.mem_cache.kv_weight_version_tracker import KvWeightVersionRecord
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner, ModelRunnerOutput
 from sglang.srt.speculative import eagle_worker_common
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -67,7 +68,8 @@ class TestModelRunnerKvWeightVersions(CustomTestCase):
             model_runner=SimpleNamespace(forward=lambda *args, **kwargs: output),
         )
         batch = SimpleNamespace(
-            apply_deprecated_skip_attn_backend_init=lambda value: None
+            apply_deprecated_skip_attn_backend_init=lambda value: None,
+            forward_mode=ForwardMode.DECODE,
         )
 
         result = TpModelWorker.forward_batch_generation(
