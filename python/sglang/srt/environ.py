@@ -1715,6 +1715,10 @@ class Envs:
     SGLANG_FORCE_FUSED_OP_BACKEND = EnvStr(None)
     USE_TRITON_W8A8_FP8_KERNEL = EnvBool(False)
     SGLANG_MOE_PADDING = EnvBool(False)
+    # Routed-experts forcing: force a sigmoid or sqrtsoftplus gate's rows on CUDA
+    # in one launch (kernels/ops/moe/moe_forced_route.py) instead of the eager
+    # reference. A replaced row's weights then match the reference's to rounding.
+    SGLANG_OPT_FUSED_FORCED_ROUTING = EnvBool(False)
 
     # ===================================================================
     # Logits and log-probability processing

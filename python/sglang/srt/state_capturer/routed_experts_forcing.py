@@ -24,6 +24,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from sglang.srt.environ import envs
 from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_FUSED_FORCED_ROUTING: bool = envs.SGLANG_OPT_FUSED_FORCED_ROUTING.get()
 _CAPABILITY_VERSION = 1
 # Refusal reason codes: a refusal's message is "<code>: <detail>", and
 # meta_info["routed_experts_forcing"]["refused"] carries the code.
@@ -623,14 +625,40 @@ def apply_forced_routing(
     renormalize: bool,
     routed_scaling_factor: Optional[float],
     apply_routed_scaling_factor_on_output: bool,
+    fused: bool = _FUSED_FORCED_ROUTING,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Route masked rows to ``forced_ids``.
 
     A row whose forced set equals the gate's keeps the gate's ids and weights;
     fused shared-expert columns are untouched.
+
+    ``fused`` takes the one-launch kernel where it covers the gate: the same
+    rows and ids, a replaced row's weights equal to rounding.
     """
     if topk_ids.shape[0] != mask.shape[0]:
         raise ValueError(f"{topk_ids.shape[0]} rows but {mask.shape[0]} forcing rows")
+    if fused:
+        from sglang.kernels.ops.moe import moe_forced_route
+
+        if moe_forced_route.covered(
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            router_logits=router_logits,
+            forced_ids=forced_ids,
+            mask=mask,
+            scoring_func=scoring_func,
+        ):
+            return moe_forced_route.moe_forced_route(
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                router_logits=router_logits,
+                forced_ids=forced_ids,
+                mask=mask,
+                scoring_func=scoring_func,
+                renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+                apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
+            )
     num_routed = forced_ids.shape[1]
     routed_ids, routed_weights = topk_ids[:, :num_routed], topk_weights[:, :num_routed]
     forced = forced_ids.to(routed_ids.dtype)
