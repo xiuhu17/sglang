@@ -64,6 +64,29 @@ class TestRouteLayout(CustomTestCase):
             self.assertEqual(rows.dtype, dtype)
             np.testing.assert_array_equal(rows, captured[:, 1:3])
 
+    def test_narrow_owns_the_rows_of_any_layer_set(self):
+        rng = np.random.default_rng(0)
+        captured = rng.integers(0, 300, size=(5, 6, 3), dtype=np.int32)
+        before = captured.copy()
+        for ids in ((0, 1, 2, 3, 4, 5), (2, 3, 4), (3,), (0, 2, 5), (4, 1)):
+            layout = RouteLayout(moe_layer_ids=ids, top_k=3, num_logical_experts=300)
+            rows = layout.narrow(captured)
+            self.assertEqual(rows.dtype, np.int16)
+            np.testing.assert_array_equal(rows, captured[:, list(ids)])
+            # The held rows never alias the captured ones, which the response keeps.
+            self.assertIsNone(rows.base)
+            self.assertFalse(np.shares_memory(rows, captured))
+            RouteSegment(start=0, routes=rows)
+            self.assertTrue(captured.flags.writeable)
+        np.testing.assert_array_equal(captured, before)
+        same_dtype = captured.astype(np.int16)
+        layout = RouteLayout(moe_layer_ids=(1, 2), top_k=3, num_logical_experts=300)
+        self.assertFalse(np.shares_memory(layout.narrow(same_dtype), same_dtype))
+        for ids in ((5, 6), (6,), (0, 7)):  # past the captured layers
+            layout = RouteLayout(moe_layer_ids=ids, top_k=3, num_logical_experts=300)
+            with self.assertRaises(IndexError):
+                layout.narrow(captured)
+
     def test_narrow_refuses_ids_it_cannot_hold(self):
         layout = RouteLayout(moe_layer_ids=(0,), top_k=1, num_logical_experts=255)
         for bad in (255, -1):

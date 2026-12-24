@@ -39,7 +39,16 @@ class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
         """Captured ``[n, layers, top_k]`` ids as held ``[n, moe_layers, top_k]``."""
         if captured.ndim != 3 or captured.shape[2] != self.top_k:
             raise ValueError(f"captured {captured.shape} for a top-{self.top_k} gate")
-        rows = captured[:, list(self.moe_layer_ids)]
+        ids = self.moe_layer_ids
+        if (
+            ids
+            and ids == tuple(range(ids[0], ids[-1] + 1))
+            and (0 <= ids[0] and ids[-1] < captured.shape[1])
+        ):
+            # Consecutive layers: a view, since the cast below copies the rows anyway.
+            rows = captured[:, ids[0] : ids[-1] + 1]
+        else:
+            rows = captured[:, list(ids)]
         if rows.size and (rows.min() < 0 or rows.max() >= self.num_logical_experts):
             raise ValueError(f"expert ids outside [0, {self.num_logical_experts})")
         return rows.astype(self.dtype)
