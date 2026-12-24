@@ -2,13 +2,19 @@ import unittest
 from array import array
 from unittest.mock import patch
 
+import torch
+
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.schedule_policy import (
+    SHORTEST_PREFILL_MATCH_WINDOW,
+    WAITING_QUEUE_PREFIX_MATCH_MAX,
     CacheAgnosticPolicy,
     CacheAwarePolicy,
     SchedulePolicy,
 )
-from sglang.srt.mem_cache.radix_cache import RadixCache
+from sglang.srt.mem_cache.base_prefix_cache import InsertParams
+from sglang.srt.mem_cache.common import match_kv_cache
+from sglang.srt.mem_cache.radix_cache import RadixCache, RadixKey
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -189,6 +195,87 @@ class TestShortestPrefillFirst(CustomTestCase):
             req.time_stats.wait_queue_entry_time = arrived
         queue = self.policy.calc_priority([long, other, short])
         self.assertEqual([req.rid for req in queue], ["short", "other", "long"])
+
+    def make_waiting(self, index, length, *, matched=True):
+        """A request sharing no prefix with another, joined in index order."""
+        req = _make_req(f"r{index}", "", range(index * 100000, index * 100000 + length))
+        req.full_untruncated_fill_ids = req.origin_input_ids[:]
+        req.time_stats.wait_queue_entry_time = index
+        if matched:
+            # What an earlier pass left on a request with nothing cached.
+            req.last_node = self.policy.tree_cache.root_node
+        return req
+
+    def calc_priority_recording_matches(self, queue):
+        matched = []
+
+        def record(req, *args, **kwargs):
+            matched.append(req.rid)
+            return match_kv_cache(req, *args, **kwargs)
+
+        with patch(
+            "sglang.srt.managers.schedule_policy.match_kv_cache", side_effect=record
+        ):
+            queue = self.policy.calc_priority(queue)
+        return queue, matched
+
+    def test_long_queue_matches_the_head_and_the_newest_unmatched(self):
+        window = SHORTEST_PREFILL_MATCH_WINDOW
+        num_matched = WAITING_QUEUE_PREFIX_MATCH_MAX + 1
+        # Shortest first, as the last pass left them, then the joins since.
+        queue = [self.make_waiting(i, 1000 + i) for i in range(num_matched)]
+        joined = [
+            self.make_waiting(num_matched + i, 5000, matched=False)
+            for i in range(window + 2)
+        ]
+        # A follow-up turn: all but its last 10 tokens are in the cache.
+        follow_up = joined[-2]
+        self.policy.tree_cache.insert(
+            InsertParams(
+                key=RadixKey(token_ids=follow_up.origin_input_ids[:4990]),
+                value=torch.empty(4990, dtype=torch.bool),
+            )
+        )
+        queue, matched = self.calc_priority_recording_matches(queue + joined)
+
+        # The two oldest joins wait for a later pass.
+        self.assertEqual(
+            matched,
+            [f"r{i}" for i in range(window)]
+            + [req.rid for req in reversed(joined[2:])],
+        )
+        self.assertEqual(follow_up.num_matched_prefix_tokens, 4990)
+        self.assertEqual(
+            [req.rid for req in queue],
+            [follow_up.rid]
+            + [f"r{i}" for i in range(num_matched)]
+            + [req.rid for req in joined if req is not follow_up],
+        )
+        self.assertIsNone(joined[0].last_node)
+
+    def test_long_queue_demotes_a_head_whose_prefix_left_the_cache(self):
+        queue = [
+            self.make_waiting(i, 1000 + i)
+            for i in range(WAITING_QUEUE_PREFIX_MATCH_MAX)
+        ]
+        # Ranked first by a match the cache no longer holds.
+        stale = self.make_waiting(len(queue), 5000)
+        stale.num_matched_prefix_tokens = stale.prefix_len = 4990
+        queue, matched = self.calc_priority_recording_matches([stale] + queue)
+
+        self.assertEqual(len(matched), SHORTEST_PREFILL_MATCH_WINDOW)
+        self.assertIn(stale.rid, matched)
+        self.assertEqual(stale.num_matched_prefix_tokens, 0)
+        self.assertEqual(queue[0].rid, "r0")
+        self.assertIs(queue[-1], stale)
+
+    def test_queue_within_the_bound_matches_every_request(self):
+        queue = [
+            self.make_waiting(i, 1000 + i, matched=i % 2 == 0)
+            for i in range(WAITING_QUEUE_PREFIX_MATCH_MAX)
+        ]
+        _, matched = self.calc_priority_recording_matches(queue[::-1])
+        self.assertEqual(matched, [req.rid for req in queue[::-1]])
 
     def test_retracted_output_is_part_of_uncached_work(self):
         replay = self.make_req("replay", 16, cached=1024)
