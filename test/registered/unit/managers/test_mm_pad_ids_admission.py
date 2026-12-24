@@ -408,7 +408,38 @@ class TestPadIdAdmission(CustomTestCase):
                     self.assertFalse(session._inflight)
                     scheduler._add_request_to_queue.assert_called_once_with(req)
                     # Its answer goes out behind a header of its prompt ids.
-                    self.assertFalse(build_detokenize_header(req).prompt_tail_ids)
+                    self.assertEqual(
+                        build_detokenize_header(req).prompt_tail_ids, array("q")
+                    )
+
+    def test_session_turn_with_empty_ids_still_goes_to_its_session(self):
+        """Empty ids are ids: the session takes a turn that adds none to its history."""
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                scheduler = _scheduler()
+                session = _open_session(scheduler, streaming=streaming)
+                first = Req(
+                    "first",
+                    "",
+                    array("q", [2, 3]),
+                    SamplingParams(max_new_tokens=8),
+                    vocab_size=VOCAB,
+                )
+                first.output_ids = array("q", [9])
+                first.finished_reason = FINISH_LENGTH(1)
+                session.turns["first"] = first
+                req = _handle(
+                    scheduler,
+                    _recv_req(
+                        [],
+                        session_params=SessionParams(
+                            id="s", rid=None if streaming else "first"
+                        ),
+                    ),
+                )
+                self.assertIsNone(req)
+                [turn] = scheduler.created
+                self.assertIs(turn.session, session)
 
     def test_turn_without_ids_keeps_the_error_of_its_session(self):
         for closing, error in ((None, "does not exist"), (True, "close was requested")):
@@ -427,7 +458,9 @@ class TestPadIdAdmission(CustomTestCase):
                 )
                 self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
                 self.assertIn(error, req.to_finish.message)
-                self.assertFalse(build_detokenize_header(req).prompt_tail_ids)
+                self.assertEqual(
+                    build_detokenize_header(req).prompt_tail_ids, array("q")
+                )
 
 
 if __name__ == "__main__":
