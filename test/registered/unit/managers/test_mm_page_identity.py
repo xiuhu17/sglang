@@ -42,6 +42,7 @@ from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+from sglang.srt.speculative.spec_registry import CustomSpecAlgo
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.kits.unified_radix_cache.config import CacheConfig
 from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
@@ -539,8 +540,6 @@ def test_plain_radix_tree_shares_at_its_own_page_size():
         dict(enable_session_radix_cache=True),
         dict(is_hybrid_ssm=True),
         dict(dllm_config=object()),
-        dict(spec_algorithm=SpeculativeAlgorithm.DSPARK),
-        dict(spec_algorithm=SpeculativeAlgorithm.EAGLE),
         dict(disaggregation_mode=DisaggregationMode.PREFILL),
         dict(disaggregation_mode=DisaggregationMode.DECODE),
     ],
@@ -548,6 +547,27 @@ def test_plain_radix_tree_shares_at_its_own_page_size():
 )
 def test_other_caches_keep_every_image_request_apart(override):
     assert _scheduler(**override)._mm_shared_cache_page_size() is None
+
+
+def test_dspark_draft_shares_like_no_draft():
+    scheduler = _scheduler(page_size=256, spec_algorithm=SpeculativeAlgorithm.DSPARK)
+    with get_context().override_server_args():
+        assert scheduler._mm_shared_cache_page_size() == 256
+
+
+@pytest.mark.parametrize(
+    "spec_algorithm",
+    [
+        algorithm
+        for algorithm in SpeculativeAlgorithm
+        if algorithm not in (SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.DSPARK)
+    ]
+    + [CustomSpecAlgo("plugin", factory=None)],
+    ids=lambda algorithm: algorithm.name,
+)
+def test_other_drafts_keep_every_image_request_apart(spec_algorithm):
+    scheduler = _scheduler(spec_algorithm=spec_algorithm)
+    assert scheduler._mm_shared_cache_page_size() is None
 
 
 @pytest.mark.parametrize(
