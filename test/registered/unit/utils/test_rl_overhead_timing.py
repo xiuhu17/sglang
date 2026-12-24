@@ -4,18 +4,23 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import enum
 import json
 import unittest
 from unittest import mock
 
 from sglang.srt.environ import envs
 from sglang.srt.utils import rl_overhead_timing
-from sglang.srt.utils.rl_overhead_timing import LOG_PREFIX, time_method, timed
+from sglang.srt.utils.rl_overhead_timing import LOG_PREFIX, span, time_method, timed
 
 
 class _Encoder:
     def encode(self, rows):
         return [rows]
+
+
+class _Mode(enum.Enum):
+    EXTEND = enum.auto()
 
 
 class TestDisabled(unittest.TestCase):
@@ -40,6 +45,15 @@ class TestDisabled(unittest.TestCase):
         time_method(encoder, "encode", "point")
         self.assertNotIn("encode", vars(encoder))
 
+    def test_span_is_one_shared_object_that_keeps_the_exception(self):
+        self.assertIs(span("point"), span("other", _Mode.EXTEND))
+        with self.assertRaisesRegex(ValueError, "refused"):
+            with span("point"):
+                raise ValueError("refused")
+
+    def test_log_interval_defaults_to_a_minute(self):
+        self.assertEqual(envs.SGLANG_RL_OVERHEAD_TIMING_INTERVAL.default, 60.0)
+
 
 class TestEnabled(unittest.TestCase):
     def setUp(self):
@@ -57,7 +71,7 @@ class TestEnabled(unittest.TestCase):
         line = self.totals.line()
         self.assertTrue(line.startswith(LOG_PREFIX))
         logged = json.loads(line[len(LOG_PREFIX) :])
-        self.assertEqual(sorted(logged), ["elapsed_s", "pid", "points"])
+        self.assertEqual(sorted(logged), ["elapsed_s", "pid", "points", "unix_s"])
         return logged["points"]
 
     def test_counts_calls_and_returns_the_result(self):
@@ -111,6 +125,19 @@ class TestEnabled(unittest.TestCase):
         self.assertEqual(points["inner"][1], 2)
         self.assertEqual(points["outer"][1], 1)
         self.assertGreaterEqual(points["outer"][0], points["inner"][0])
+
+    def test_span_times_its_block_by_name_and_mode(self):
+        with span("block"):
+            pass
+        for _ in range(2):
+            with span("block", _Mode.EXTEND):
+                pass
+        with self.assertRaisesRegex(ValueError, "refused"):
+            with span("block"):
+                raise ValueError("refused")
+        points = self._points()
+        self.assertEqual(points["block"][1], 2)
+        self.assertEqual(points["block.extend"][1], 2)
 
     def test_time_method_times_one_object(self):
         timed_encoder, other = _Encoder(), _Encoder()

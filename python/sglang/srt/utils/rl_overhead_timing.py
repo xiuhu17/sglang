@@ -4,13 +4,14 @@
 function it is given and ``time_method`` does nothing, so no call changes.
 
 A process that has run a timed call logs, once a minute while its totals
-change, one line::
+change (``SGLANG_RL_OVERHEAD_TIMING_INTERVAL`` sets the seconds), one line::
 
-    RL_OVERHEAD_TIMING {"pid": 71, "elapsed_s": 600.0, "points": {"forcing.admit": [1.25, 812]}}
+    RL_OVERHEAD_TIMING {"pid": 71, "elapsed_s": 600.0, "unix_s": 1798070400.0, "points": {"forcing.admit": [1.25, 812]}}
 
 ``points`` maps each timer to its seconds and calls since the process started,
-and ``elapsed_s`` is the time since then. A timer covers the whole call it
-wraps, the timers nested in it included. It reads ``time.perf_counter`` and
+``elapsed_s`` is the time since then, and ``unix_s`` is the wall clock when the
+totals were read. A timer covers the whole call or block it wraps, the timers
+nested in it included. It reads ``time.perf_counter`` and
 does not synchronize the device, so it leaves out device work the call only
 launches.
 """
@@ -33,7 +34,7 @@ ENABLED: bool = envs.SGLANG_RL_OVERHEAD_TIMING.get()
 LOG_PREFIX = "RL_OVERHEAD_TIMING "
 # Logged when a timer itself fails. The totals of a process that logged it miss calls.
 FAILURE_MESSAGE = "An RL overhead timer failed"
-_LOG_INTERVAL_SECS = 60.0
+_LOG_INTERVAL_SECS: float = envs.SGLANG_RL_OVERHEAD_TIMING_INTERVAL.get()
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 # A timer's name, or a function of the wrapped call's first argument that returns it.
@@ -96,6 +97,7 @@ class _Totals:
             {
                 "pid": os.getpid(),
                 "elapsed_s": round(time.perf_counter() - self._started_at, 3),
+                "unix_s": round(time.time(), 3),
                 "points": points,
             }
         )
@@ -133,6 +135,48 @@ def timed(name: _Name) -> Callable[[_F], _F]:
         return wrapper
 
     return decorate
+
+
+class _Span:
+    __slots__ = ("_name", "_started")
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+        self._started = 0.0
+
+    def __enter__(self) -> None:
+        self._started = time.perf_counter()
+
+    def __exit__(self, *exc_info) -> bool:
+        secs = time.perf_counter() - self._started
+        try:
+            _TOTALS.add(self._name, secs)
+        except Exception:
+            # A timer must not replace what the block it times raises.
+            _TOTALS.failed()
+        return False
+
+
+class _NoSpan:
+    __slots__ = ()
+
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, *exc_info) -> bool:
+        return False
+
+
+_NO_SPAN = _NoSpan()
+
+
+def span(name: str, mode: Any = None) -> Union[_Span, _NoSpan]:
+    """A context manager that times its block under ``name``, or under
+    ``name.<mode.name in lower case>`` when given an enum member such as a
+    forward mode. With the timers off it does nothing."""
+    if not ENABLED:
+        return _NO_SPAN
+    return _Span(name if mode is None else f"{name}.{mode.name.lower()}")
 
 
 def time_method(obj: Any, method: str, name: str) -> None:

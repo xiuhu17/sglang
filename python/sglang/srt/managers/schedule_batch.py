@@ -14,6 +14,7 @@ from sglang.srt.runtime_context import (
 )
 from sglang.srt.utils.common import ceil_align, flatten_arrays_to_pinned_cpu
 from sglang.srt.utils.device import async_h2d, is_pin_memory_available
+from sglang.srt.utils.rl_overhead_timing import timed
 from sglang.srt.utils.weight_versions import (
     WeightVersionEvent,
     WeightVersionSpans,
@@ -2365,6 +2366,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 continue
             req.logprob_start_len = max(req.logprob_start_len, encoder_len)
 
+    @timed("sched.prepare_for_extend")
     def prepare_for_extend(self):
         self.forward_mode = ForwardMode.EXTEND
 
@@ -3263,6 +3265,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             latest_output_ids
         )
 
+    @timed("sched.prepare_for_decode")
     def prepare_for_decode(self):
         self.forward_mode = ForwardMode.DECODE
         self.mamba_track_seqlens_cpu = None
