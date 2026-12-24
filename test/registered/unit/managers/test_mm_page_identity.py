@@ -379,6 +379,8 @@ def _token(position, value):
 UNQUALIFIED = {
     "not declared causal": lambda: _request([32, ("A", 8), 3], causal=False),
     "session": lambda: _request([32, ("A", 8), 3], session_id="s"),
+    # a session's later turns carry the session itself and no id
+    "session turn": lambda: _request([32, ("A", 8), 3], session=object()),
     "input embeds": lambda: _request([32, ("A", 8), 3], input_embeds=[[0.0]]),
     "positional overrides": lambda: _request(
         [32, ("A", 8), 3],
