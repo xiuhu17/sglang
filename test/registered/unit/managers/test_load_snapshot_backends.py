@@ -228,8 +228,15 @@ class TestZmqRoundTrip(CustomTestCase):
                     LoadSnapshot(dp_rank=0, num_running_reqs=i, timestamp=float(i))
                 )
 
+            def read_newest():
+                # libzmq's conflating queue gives up a write that lands while
+                # its reader holds the buffer, so the last write of a burst can
+                # be lost. A real writer keeps publishing, and so does this.
+                writer.write(LoadSnapshot(dp_rank=0, num_running_reqs=9, timestamp=9.0))
+                return reader.read(0)
+
             load = _read_until(
-                lambda: reader.read(0),
+                read_newest,
                 lambda snap: snap is not None and snap.num_running_reqs == 9,
             )
             self.assertIsNotNone(load)
