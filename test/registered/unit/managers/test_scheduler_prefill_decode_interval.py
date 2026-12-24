@@ -49,11 +49,12 @@ def _make_scheduler(
     return scheduler
 
 
-def _arm(scheduler: Scheduler) -> None:
+def _arm(scheduler: Scheduler, *, contains_last_prefill_chunk: bool = True) -> None:
     scheduler._arm_prefill_decode_interval(
         SimpleNamespace(
             forward_mode=SimpleNamespace(is_extend=lambda: True),
             is_extend_in_batch=True,
+            contains_last_prefill_chunk=contains_last_prefill_chunk,
         )
     )
 
@@ -132,7 +133,7 @@ class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
 class TestPrefillDecodeIntervalBetweenChunks(unittest.TestCase):
     def test_default_keeps_interval_between_chunks(self):
         scheduler = _make_scheduler(interval=4, min_bs=0, chunked_reqs=[object()])
-        _arm(scheduler)
+        _arm(scheduler, contains_last_prefill_chunk=False)
 
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
 
@@ -140,7 +141,7 @@ class TestPrefillDecodeIntervalBetweenChunks(unittest.TestCase):
         scheduler = _make_scheduler(
             interval=4, min_bs=0, between_chunks=0, chunked_reqs=[object()]
         )
-        _arm(scheduler)
+        _arm(scheduler, contains_last_prefill_chunk=False)
 
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
 
@@ -148,12 +149,22 @@ class TestPrefillDecodeIntervalBetweenChunks(unittest.TestCase):
         scheduler = _make_scheduler(
             interval=4, min_bs=0, between_chunks=1, chunked_reqs=[object()]
         )
-        _arm(scheduler)
+        _arm(scheduler, contains_last_prefill_chunk=False)
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 1)
 
         # The batch with the last chunk leaves no request between chunks.
         scheduler.chunked_reqs.clear()
         _arm(scheduler)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
+
+    def test_last_chunk_with_first_chunk_of_next_prompt_keeps_interval(self):
+        # The batch finishes one prompt and the rest of its token budget starts
+        # the next one, which is then the request between chunks.
+        scheduler = _make_scheduler(
+            interval=4, min_bs=0, between_chunks=0, chunked_reqs=[object()]
+        )
+        _arm(scheduler, contains_last_prefill_chunk=True)
+
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
 
     def test_dp_keeps_interval_between_chunks(self):
@@ -164,7 +175,7 @@ class TestPrefillDecodeIntervalBetweenChunks(unittest.TestCase):
             between_chunks=0,
             chunked_reqs=[object()],
         )
-        _arm(scheduler)
+        _arm(scheduler, contains_last_prefill_chunk=False)
 
         self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
 

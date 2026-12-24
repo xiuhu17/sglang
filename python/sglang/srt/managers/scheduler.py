@@ -1550,10 +1550,13 @@ class Scheduler(
             rounds = self.prefill_decode_interval
             # With the whole interval after every chunk of a long prompt, the
             # requests waiting behind it wait chunks * interval decode rounds.
+            # A batch that also finishes a prompt keeps the whole interval, so
+            # prompts queued back to back cannot chain without decode rounds.
             if (
                 self._prefill_decode_interval_between_chunks >= 0
                 and not self.require_mlp_sync
                 and self.chunked_req is not None
+                and not batch.contains_last_prefill_chunk
             ):
                 rounds = self._prefill_decode_interval_between_chunks
             self._prefill_decode_interval_remaining = rounds

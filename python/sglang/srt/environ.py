@@ -733,8 +733,8 @@ class Envs:
     SGLANG_PREFILL_TILE_BUDGET_MODE = EnvStr("compact")
     SGLANG_PREFILL_DELAYER_MAX_PREFILL_BS_WINDOW_SIZE = EnvInt(16)
     # Decode rounds --prefill-decode-interval runs after a prefill batch that
-    # leaves a request between two chunks of its prefill; -1 keeps the interval
-    # itself. Not used under DP attention.
+    # holds only a chunk of a prompt with more chunks to come; -1 keeps the
+    # interval itself. Not used under DP attention.
     SGLANG_PREFILL_DECODE_INTERVAL_BETWEEN_CHUNKS = EnvInt(-1)
 
     # ===================================================================
