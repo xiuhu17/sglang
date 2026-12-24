@@ -19,6 +19,10 @@ from triton.language.extra import libdevice
 
 # The gates whose weights depend only on the chosen experts' own logits.
 _SCORING_FUNC_MAP = {"sigmoid": 0, "sqrtsoftplus": 1}
+# The ones ``covered`` hands to the kernel. On a B200 a replaced sigmoid row's
+# weights are up to 29 fp32 steps from the eager ones (sqrtsoftplus: 5), so
+# sigmoid gates keep the eager path.
+_COVERED_SCORING_FUNCS = ("sqrtsoftplus",)
 _LOGIT_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 _BLOCK_M = 16
 
@@ -138,7 +142,7 @@ def covered(
 ) -> bool:
     """Whether :func:`moe_forced_route` serves this gate output. Metadata only."""
     return (
-        scoring_func in _SCORING_FUNC_MAP
+        scoring_func in _COVERED_SCORING_FUNCS
         and topk_ids.is_cuda
         and topk_ids.dtype == torch.int32
         and topk_weights.dtype == torch.float32
