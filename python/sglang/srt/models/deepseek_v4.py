@@ -123,6 +123,7 @@ from sglang.srt.layers.quantization.mxfp8_input import (
     Mxfp8SwizzledInput,
     deepgemm_mxfp8_linear_input,
     deepgemm_pair_takes_flashinfer,
+    prepares_deepgemm_mxfp8_input,
     zero_deepgemm_mxfp8_scale_rows,
 )
 from sglang.srt.layers.radix_attention import RadixAttention
@@ -1545,11 +1546,17 @@ class MQALayer(MqaAttentionBase):
         self.mega_wo_a = None
         self.mega_wq_b_permuted = False
         if self.use_mega_attention:
+            # Only a linear whose method prepares the MXFP8 view clears the request
+            # again when it cannot serve it; an unquantized linear (NVFP4 W4A16 keeps
+            # self_attn in BF16) takes BF16 rows.
             self.wo_b.deepgemm_mxfp8_input = (
                 self.n_local_groups * self.o_lora_rank == self.wo_b.weight.shape[-1]
+                and prepares_deepgemm_mxfp8_input(self.wo_b)
             )
             if self.fuse_wqa_wkv:
-                self.wqkv_a.deepgemm_mxfp8_input = True
+                self.wqkv_a.deepgemm_mxfp8_input = prepares_deepgemm_mxfp8_input(
+                    self.wqkv_a
+                )
 
         self.use_fused_qk_norm_rope = _is_hip and _hip.use_fused_qk_norm_rope(self)
         # Static eligibility; token count and wo_b's output format are checked

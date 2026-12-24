@@ -63,6 +63,14 @@ def batch_invariant_or_deterministic() -> bool:
     )
 
 
+def prepares_deepgemm_mxfp8_input(linear) -> bool:
+    """Whether a linear's method re-checks a requested ``deepgemm_mxfp8_input``
+    once the weights load. Any other method leaves the request as the model set it."""
+    return hasattr(
+        getattr(linear, "quant_method", None), "prepare_deepgemm_mxfp8_input"
+    )
+
+
 def deepgemm_pair_takes_flashinfer() -> bool:
     """Whether a DeepGEMM producer feeding a FlashInfer linear writes FlashInfer's
     128x4 scales; batch-invariant and deterministic modes keep the DeepGEMM GEMM."""
