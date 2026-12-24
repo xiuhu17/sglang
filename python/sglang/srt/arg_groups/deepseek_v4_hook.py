@@ -456,6 +456,8 @@ def validate_deepseek_v41_features(server_args: ServerArgs) -> None:
         # A capturer writes a layer's rows from row 0 on: the late layers' tail rows
         # would land on the extend's first rows and leave the others stale.
         ("returning routed experts", cfg.enable_return_routed_experts),
+        # Same for the indexer top-k of the layer the tail starts at.
+        ("returning the indexer top-k", cfg.enable_return_indexer_topk),
         (
             "prefill CP with the prefill CUDA graph",
             (cfg.enable_prefill_cp or cfg.attn_cp_size != 1)
