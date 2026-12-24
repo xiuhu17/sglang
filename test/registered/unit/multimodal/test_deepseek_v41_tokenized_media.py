@@ -55,6 +55,9 @@ from sglang.srt.multimodal.token_space_mm_process.registry import (
     TOKEN_SPACE_STRATEGY_MAPPING,
     register_token_space_models,
 )
+from sglang.srt.multimodal.token_space_mm_process.serving_spec import (
+    TokenSpaceServingSpec,
+)
 from sglang.srt.runtime_context import publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -200,6 +203,16 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
         self.assert_same_media(served_output, legacy_output)
         # Both let the radix cache share the pages before an image.
         self.assertTrue(legacy_output.has_causal_image_positions)
+        # Only because this model's spec says so.
+        with patch.object(served._serving_spec, "has_causal_image_positions", False):
+            undeclared = asyncio.run(
+                served.process_mm_data_async(
+                    image_data=self.images, input_text=input_ids
+                )
+            )
+        self.assertFalse(undeclared.has_causal_image_positions)
+        # A model without a spec of its own does not.
+        self.assertFalse(TokenSpaceServingSpec.has_causal_image_positions)
         # A trainer gets model inputs only, and each image's legacy span, half-open.
         self.assertNotIn("num_image_tokens", trainer_output)
         self.assertEqual(
