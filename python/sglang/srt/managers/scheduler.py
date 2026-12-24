@@ -1454,6 +1454,9 @@ class Scheduler(
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
         self.prefill_decode_interval = get_schedule().prefill_decode_interval or 0
         self._prefill_decode_interval_remaining = 0
+        self._prefill_decode_interval_between_chunks = (
+            envs.SGLANG_PREFILL_DECODE_INTERVAL_BETWEEN_CHUNKS.get()
+        )
         self.prefill_decode_interval_min_bs = (
             get_schedule().prefill_decode_interval_min_bs
         )
@@ -1544,7 +1547,16 @@ class Scheduler(
             else batch.forward_mode.is_extend()
         )
         if is_extend:
-            self._prefill_decode_interval_remaining = self.prefill_decode_interval
+            rounds = self.prefill_decode_interval
+            # With the whole interval after every chunk of a long prompt, the
+            # requests waiting behind it wait chunks * interval decode rounds.
+            if (
+                self._prefill_decode_interval_between_chunks >= 0
+                and not self.require_mlp_sync
+                and self.chunked_req is not None
+            ):
+                rounds = self._prefill_decode_interval_between_chunks
+            self._prefill_decode_interval_remaining = rounds
 
     def init_metrics_reporter(self) -> None:
         # Override point for deployments that need a specialized reporter.

@@ -32,11 +32,18 @@ register_cpu_ci(est_time=12, suite="base-a-test-cpu")
 
 
 def _make_scheduler(
-    *, interval: int, min_bs: int, require_mlp_sync: bool = False
+    *,
+    interval: int,
+    min_bs: int,
+    require_mlp_sync: bool = False,
+    between_chunks: int = -1,
+    chunked_reqs=(),
 ) -> Scheduler:
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.prefill_decode_interval = interval
     scheduler._prefill_decode_interval_remaining = 0
+    scheduler._prefill_decode_interval_between_chunks = between_chunks
+    scheduler.chunked_reqs = list(chunked_reqs)
     scheduler.prefill_decode_interval_min_bs = min_bs
     scheduler.require_mlp_sync = require_mlp_sync
     return scheduler
@@ -120,6 +127,46 @@ class TestPrefillDecodeIntervalNothingDecodes(unittest.TestCase):
         running = _make_running_batch(3, prefill_only=True)
         self.assertTrue(scheduler._should_defer_prefill(running))
         self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(0)))
+
+
+class TestPrefillDecodeIntervalBetweenChunks(unittest.TestCase):
+    def test_default_keeps_interval_between_chunks(self):
+        scheduler = _make_scheduler(interval=4, min_bs=0, chunked_reqs=[object()])
+        _arm(scheduler)
+
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
+
+    def test_zero_runs_next_chunk_without_decode_rounds(self):
+        scheduler = _make_scheduler(
+            interval=4, min_bs=0, between_chunks=0, chunked_reqs=[object()]
+        )
+        _arm(scheduler)
+
+        self.assertFalse(scheduler._should_defer_prefill(_make_running_batch(8)))
+
+    def test_rounds_between_chunks_then_interval_after_last_chunk(self):
+        scheduler = _make_scheduler(
+            interval=4, min_bs=0, between_chunks=1, chunked_reqs=[object()]
+        )
+        _arm(scheduler)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 1)
+
+        # The batch with the last chunk leaves no request between chunks.
+        scheduler.chunked_reqs.clear()
+        _arm(scheduler)
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
+
+    def test_dp_keeps_interval_between_chunks(self):
+        scheduler = _make_scheduler(
+            interval=4,
+            min_bs=0,
+            require_mlp_sync=True,
+            between_chunks=0,
+            chunked_reqs=[object()],
+        )
+        _arm(scheduler)
+
+        self.assertEqual(scheduler._prefill_decode_interval_remaining, 4)
 
 
 class _CpuGroup:
