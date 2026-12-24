@@ -569,6 +569,14 @@ def test_page_too_small_for_a_pad_cycle_shares_nothing():
     assert _request([12, ("A", 8), 3], page_size=4).cache_salt is None
 
 
+def test_smallest_span_and_gap_share():
+    # a span of exactly one pad cycle
+    assert _request([32, ("A", 4), 3], page_size=16).cache_salt is None
+    # a span at position 0, and one text token between two spans
+    assert _request([("A", 8), 3], page_size=16).cache_salt is None
+    assert _request([32, ("A", 8), 1, ("B", 8), 3], page_size=16).cache_salt is None
+
+
 def _padded(parts=(32, ("A", 8), 3)):
     req = _request(list(parts))
     return req.origin_input_ids, req.multimodal_inputs.mm_items
@@ -598,7 +606,7 @@ def test_spans_need_32_byte_identities():
     "offset",
     [
         (32, 39, 0),
-        bytes([32, 39]),
+        pytest.param(bytes([32, 39]), id="bytes"),
         (np.int64(32), 39),
         (32, np.int64(39)),
         (32.0, 39),
@@ -618,6 +626,7 @@ def test_no_tokens_hold_no_pad_ids():
     assert not has_mm_pad_ids(array("q"))
     assert not has_mm_pad_ids(array("q", [0, MM_PAD_SHIFT_VALUE - 1]))
     assert has_mm_pad_ids(array("q", [0, MM_PAD_SHIFT_VALUE]))
+    assert has_mm_pad_ids(array("q", [MM_PAD_SHIFT_VALUE]))
     assert _request([0], page_size=16).cache_salt is None
 
 
