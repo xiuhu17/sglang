@@ -9,9 +9,12 @@ from typing import (
     TYPE_CHECKING,
     Callable,
     Dict,
+    Iterable,
     List,
     Literal,
+    NamedTuple,
     Optional,
+    Sequence,
     Tuple,
     TypeVar,
     Union,
@@ -1382,6 +1385,14 @@ class DeepseekV4AttnBackend(
         self._indexer_capturer_slots: Dict[int, int] = {
             int(lid): idx for idx, lid in enumerate(index_source_layers)
         }
+        # The index layers of each compress ratio that this runner runs, in order:
+        # a decode forward that converts their top-k at once does it at the last.
+        layer_info = model_runner.layer_info
+        self._decode_capture_groups = _decode_capture_groups(
+            self._indexer_capturer_slots,
+            getattr(model_runner.model_config.hf_text_config, "compress_ratios", ()),
+            range(layer_info.start_layer, layer_info.end_layer),
+        )
         head_dim = model_runner.model_config.head_dim
         assert head_dim == 512, (
             "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
@@ -4339,10 +4350,73 @@ class DeepseekV4AttnBackend(
         slot = self._indexer_capturer_slots.get(layer_id)
         if slot is None:
             return
+        if capturer.groups_decode:
+            self._capture_low_ratio_decode_topk_of_ratio(
+                capturer, layer_id, slot, inputs
+            )
+            return
         raw_indices = _page_indices_to_raw_indices(
             inputs.out_page_indices, inputs.paged_metadata
         )
         capturer.capture(slot, raw_indices)
+
+    def _capture_low_ratio_decode_topk_of_ratio(
+        self, capturer, layer_id: int, slot: int, inputs: DecodeInputs
+    ) -> None:
+        """Capture what the index layers of a compress ratio selected in this
+        forward at the last of them, converted at once. The conversion is of each
+        element with the page table and length of its row, the same ones for every
+        layer of the ratio in a forward: the rows are those of converting each
+        layer, with one sort of the page table in place of one a layer."""
+        ratio = inputs.compress_ratio
+        metadata = inputs.paged_metadata
+        group = self._decode_capture_groups.get(ratio, ())
+        kept = capturer.unconverted_decode_topk.setdefault(ratio, [])
+        if (
+            len(kept) >= len(group)
+            or group[len(kept)] != layer_id
+            or any(of_layer.metadata is not metadata for of_layer in kept)
+        ):
+            # Converted or left, they would be stored as the rows of another step.
+            raise RuntimeError(
+                f"decode capture of the index top-k: layer {layer_id} of compress "
+                f"ratio {ratio} came after layers "
+                f"{[of_layer.layer_id for of_layer in kept]} left theirs to "
+                f"convert, of the index layers {list(group)} of the ratio in one "
+                "forward"
+            )
+        rows = metadata.compressed_seq_lens.numel()
+        pages = inputs.out_page_indices[:rows]
+        is_last = layer_id == group[-1]
+        kept.append(
+            _UnconvertedDecodeTopk(
+                layer_id=layer_id,
+                slot=slot,
+                metadata=metadata,
+                # The next layer of the ratio selects into the same buffer.
+                page_indices=pages if is_last else pages.clone(),
+                checked_raw_indices=(
+                    None
+                    if capturer.decode_conversion_check is None
+                    else _page_indices_to_raw_indices(inputs.out_page_indices, metadata)
+                ),
+            )
+        )
+        if not is_last:
+            return
+        raw_indices = _page_indices_to_raw_indices(
+            torch.cat([of_layer.page_indices for of_layer in kept], dim=1), metadata
+        )
+        topk = pages.shape[1]
+        for i, of_layer in enumerate(kept):
+            layer_raw_indices = raw_indices[:, i * topk : (i + 1) * topk]
+            capturer.capture(of_layer.slot, layer_raw_indices)
+            if (checked := of_layer.checked_raw_indices) is not None:
+                capturer.decode_conversion_check[0] += checked.numel()
+                capturer.decode_conversion_check[1] += (
+                    layer_raw_indices != checked
+                ).sum()
+        kept.clear()
 
     def _make_low_ratio_decode_indexer_inputs(self, layer, x, q_lora, req, pos, mode):
         ratio = layer.compress_ratio
@@ -5568,6 +5642,30 @@ def _pad_tensor_to_size(tensor: torch.Tensor, size: int, *, value: int = 0):
             ],
             dim=0,
         )
+
+
+class _UnconvertedDecodeTopk(NamedTuple):
+    """What an index layer selected in a decode forward, until the last index
+    layer of its compress ratio converts it."""
+
+    layer_id: int
+    slot: int
+    metadata: PagedIndexerMetadata
+    page_indices: torch.Tensor
+    # The layer's own conversion, when the diagnostic compares the two.
+    checked_raw_indices: Optional[torch.Tensor]
+
+
+def _decode_capture_groups(
+    index_layer_ids: Iterable[int], compress_ratios: Sequence[int], layers: range
+) -> Dict[int, Tuple[int, ...]]:
+    """The index layers of each compress ratio among ``layers``, those a runner
+    runs, in the order a forward runs them."""
+    groups: Dict[int, List[int]] = {}
+    for layer_id in sorted(index_layer_ids):
+        if layer_id in layers:
+            groups.setdefault(int(compress_ratios[layer_id]), []).append(layer_id)
+    return {ratio: tuple(of_ratio) for ratio, of_ratio in groups.items()}
 
 
 def _page_indices_to_raw_indices(

@@ -20,6 +20,7 @@ from sglang.srt.configs.model_config import (
     is_deepseek_v4,
 )
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import (
     get_exec,
     get_resources,
@@ -29,7 +30,12 @@ from sglang.srt.runtime_context import (
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.state_capturer import hicache_carry
-from sglang.srt.state_capturer.base import _GB, BaseHostCache, BaseTopkCapturer
+from sglang.srt.state_capturer.base import (
+    _GB,
+    BaseHostCache,
+    BaseTopkCapturer,
+    TopkCaptureOutput,
+)
 from sglang.srt.state_capturer.indexer_topk_codec import (
     ZSTD,
     decode_indexer_topk,
@@ -62,6 +68,14 @@ _MIN_RUN_ROWS = 16
 # them from a mapping of the held file, in place of a second copy of them out
 # of the cache.
 MAP_HELD_ENV = "SGLANG_INDEXER_NVME_MAP_HELD"
+# Set to 1, a decode forward converts the top-k of the index layers of a
+# compress ratio to positions at once, at the last of them, in place of once a
+# layer: one sort of the page table for the ratio. The rows are the same.
+GROUP_DECODE_ENV = "SGLANG_INDEXER_GROUP_DECODE_CONVERSION"
+# Set to 1 with it, the forward converts every layer on its own as well and
+# counts, on the device, the elements the two conversions differ in: a
+# diagnostic, logged from time to time.
+CHECK_GROUP_DECODE_ENV = "SGLANG_INDEXER_CHECK_GROUP_DECODE_CONVERSION"
 _LIBC_FALLOCATE = None
 
 
@@ -75,6 +89,14 @@ def run_io_enabled() -> bool:
 
 def map_held_enabled() -> bool:
     return _env_enabled(MAP_HELD_ENV)
+
+
+def group_decode_enabled() -> bool:
+    return _env_enabled(GROUP_DECODE_ENV)
+
+
+def check_group_decode_enabled() -> bool:
+    return _env_enabled(CHECK_GROUP_DECODE_ENV)
 
 
 def _long_runs(slots: np.ndarray, num_slots: int) -> list[tuple[int, int]]:
@@ -578,6 +600,12 @@ class _EliasFanoHostCache(NvmeMmapHostCache):
 class IndexerTopkCapturer(BaseTopkCapturer):
     # The Elias-Fano codec when rows are stored packed.
     _ef = None
+    # Whether a decode forward converts its top-k once a compress ratio
+    # (GROUP_DECODE_ENV): the attention backend's.
+    groups_decode = False
+    # The elements CHECK_GROUP_DECODE_ENV compared and those that differed, on
+    # the device.
+    decode_conversion_check: Optional[torch.Tensor] = None
 
     def __init__(
         self,
@@ -637,11 +665,67 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             allocate_device_cache=keeps_rows,
             host_cache=nvme_host_cache,
         )
+        self.groups_decode = keeps_rows and group_decode_enabled()
+        # By compress ratio, what the index layers of a decode forward selected
+        # and its last index layer of the ratio is to convert.
+        self.unconverted_decode_topk: dict[int, list] = {}
+        if self.groups_decode:
+            logger.info(
+                "IndexerTopkCapturer converts the decode top-k of the index layers "
+                "of a compress ratio at once"
+            )
+            if check_group_decode_enabled():
+                self.decode_conversion_check = torch.zeros(
+                    2, dtype=torch.int64, device=device
+                )
+                self._check_logged_at = time.monotonic()
+                logger.info(
+                    "IndexerTopkCapturer also converts the decode top-k of every "
+                    "index layer on its own, and counts the elements that differ"
+                )
 
     def capture(self, layer_id: int, topk_indices: torch.Tensor):
         if self.device_cache is None:
             return
         super().capture(layer_id, topk_indices)
+
+    def on_forward_end(
+        self,
+        forward_batch: ForwardBatch,
+        can_run_graph: bool,
+        cuda_graph_batch: Optional[int],
+        no_copy_to_cpu: bool = False,
+    ) -> Optional[TopkCaptureOutput]:
+        if self.groups_decode:
+            if left := {
+                ratio: len(kept)
+                for ratio, kept in self.unconverted_decode_topk.items()
+                if kept
+            }:
+                # The device cache has the rows of an earlier step in their place.
+                raise RuntimeError(
+                    "a forward ended with the decode top-k of index layers left to "
+                    f"convert (layers by compress ratio: {left})"
+                )
+            self._log_decode_conversion_check()
+        return super().on_forward_end(
+            forward_batch, can_run_graph, cuda_graph_batch, no_copy_to_cpu
+        )
+
+    def _log_decode_conversion_check(self) -> None:
+        check = self.decode_conversion_check
+        now = time.monotonic()
+        if check is None or now - self._check_logged_at < _HOLD_LOG_INTERVAL_SECS:
+            return
+        self._check_logged_at = now
+        # Waits for the forward that has just been launched.
+        compared, differing = check.tolist()
+        (logger.error if differing else logger.info)(
+            "IndexerTopkCapturer decode conversion check: %d elements compared, "
+            "%d differ",
+            compared,
+            differing,
+        )
 
     @timed("indexer.hold")
     def hold(self, slots: torch.Tensor) -> FileRows:
