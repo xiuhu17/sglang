@@ -269,6 +269,17 @@ class TestShortestPrefillFirst(CustomTestCase):
         self.assertEqual(queue[0].rid, "r0")
         self.assertIs(queue[-1], stale)
 
+    def test_long_queue_on_a_fast_matching_cache_matches_every_request(self):
+        queue = [
+            self.make_waiting(i, 1000 + i)
+            for i in range(WAITING_QUEUE_PREFIX_MATCH_MAX + 1)
+        ]
+        with patch.object(
+            self.policy.tree_cache, "supports_fast_match_prefix", return_value=True
+        ):
+            _, matched = self.calc_priority_recording_matches(queue[::-1])
+        self.assertEqual(matched, [req.rid for req in queue[::-1]])
+
     def test_queue_within_the_bound_matches_every_request(self):
         queue = [
             self.make_waiting(i, 1000 + i, matched=i % 2 == 0)

@@ -45,6 +45,14 @@ class TestSchedulePolicyWaitingQueueMatching(unittest.TestCase):
         policy._bounded_active = True
         self.assertFalse(policy.waiting_queue_prefix_matched([None] * 129))
 
+    def test_shortest_prefill_first_matches_part_of_a_long_queue(self):
+        policy = self.make_policy(CacheAwarePolicy.SHORTEST_PREFILL_FIRST, False)
+        self.assertTrue(policy.waiting_queue_prefix_matched([None] * 128))
+        self.assertFalse(policy.waiting_queue_prefix_matched([None] * 129))
+
+        policy.tree_cache = SimpleNamespace(supports_fast_match_prefix=lambda: True)
+        self.assertTrue(policy.waiting_queue_prefix_matched([None] * 129))
+
 
 class TestSchedulerLoadInquirer(unittest.TestCase):
     def make_inquirer(

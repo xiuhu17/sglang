@@ -515,7 +515,9 @@ class SchedulePolicy:
         return self.policy
 
     def waiting_queue_prefix_matched(self, waiting_queue: List[Req]) -> bool:
-        if self._bounded_active:
+        if self._bounded_active or self._bounds_shortest_prefill_matching(
+            waiting_queue
+        ):
             return False
         policy = self._determine_active_policy(waiting_queue)
         return (
@@ -631,6 +633,14 @@ class SchedulePolicy:
             - self.shortest_prefill_aging_factor * waited_tokens
         )
 
+    def _bounds_shortest_prefill_matching(self, waiting_queue: List[Req]) -> bool:
+        """Whether a shortest-prefill-first pass matches only part of the queue."""
+        return (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+            and not self.tree_cache.supports_fast_match_prefix()
+        )
+
     def _shortest_prefill_match_window(
         self, waiting_queue: List[Req], processed_tokens: int
     ) -> List[Req]:
@@ -639,7 +649,7 @@ class SchedulePolicy:
         work the last match left and the newest requests not matched since they
         joined; the rest rank by that work until they reach the head. Admission
         matches again, so a stale rank costs order, never a wrong prefix."""
-        if len(waiting_queue) <= WAITING_QUEUE_PREFIX_MATCH_MAX:
+        if not self._bounds_shortest_prefill_matching(waiting_queue):
             return waiting_queue
         # Read before the sort, while the joins of this pass are still at the
         # back: newest first, as a follow-up turn finds its prefix while warm.
