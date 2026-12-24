@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import msgspec
+import numpy as np
 import pytest
 import torch
 
@@ -16,6 +17,7 @@ from sglang.srt.managers.mm_page_identity import (
     MM_LEGACY_NAMESPACE,
     MM_PAGE_NAMESPACE,
     cross_page_image_spans,
+    has_mm_pad_ids,
 )
 from sglang.srt.managers.mm_utils import pad_mm_tokens
 from sglang.srt.managers.req_types import (
@@ -23,6 +25,7 @@ from sglang.srt.managers.req_types import (
     MultimodalDataItem,
     MultimodalInputs,
     MultimodalProcessorOutput,
+    _compute_pad_values,
 )
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.managers.scheduler import Scheduler
@@ -393,6 +396,7 @@ UNQUALIFIED = {
     "offsets one early": _edited(_offsets([(31, 38)])),
     "offsets too short": _edited(_offsets([(32, 38)])),
     "offsets past the end": _edited(_offsets([(32, 99)])),
+    "offsets one past the last token": _edited(_offsets([(32, 40)]), (32, ("A", 8))),
     "two offsets": _edited(_offsets([(32, 39), (32, 39)])),
     "no offsets": _edited(_offsets(None)),
     "spans out of order": _edited(
@@ -401,9 +405,14 @@ UNQUALIFIED = {
     "another image's sentinels": _edited(
         lambda req, items: items[0].set_identity(_identity("B"))
     ),
-    "one sentinel off": _edited(_token(37, MM_PAD_SHIFT_VALUE + 5)),
+    # each of the four sentinels, in the span's second cycle
+    **{
+        f"sentinel {i} of a cycle off": _edited(_token(36 + i, MM_PAD_SHIFT_VALUE + 5))
+        for i in range(4)
+    },
     "text inside the span": _edited(_token(37, 7)),
     "sentinel before the span": _edited(_token(3, MM_PAD_SHIFT_VALUE + 5)),
+    "smallest pad id before the span": _edited(_token(3, MM_PAD_SHIFT_VALUE)),
     "sentinel after the span": _edited(_token(41, MM_PAD_SHIFT_VALUE)),
     "truncated span": _edited(
         lambda req, items: setattr(req, "origin_input_ids", req.origin_input_ids[:38])
@@ -428,8 +437,77 @@ def test_unqualified_request_keeps_its_own_namespace(case):
 
 
 def test_page_too_small_for_a_pad_cycle_shares_nothing():
-    req = _request([8, ("A", 8), 3], page_size=2)
-    assert req.cache_salt == _legacy_salt(None, "A")
+    for page_size in (2, 3):
+        req = _request([12, ("A", 8), 3], page_size=page_size)
+        assert req.cache_salt == _legacy_salt(None, "A")
+    # a page of one cycle identifies the span that starts on it
+    assert _request([12, ("A", 8), 3], page_size=4).cache_salt is None
+
+
+def _padded(parts=(32, ("A", 8), 3)):
+    req = _request(list(parts))
+    return req.origin_input_ids, req.multimodal_inputs.mm_items
+
+
+def test_spans_need_a_flat_integer_token_array():
+    tokens, items = _padded()
+    flat = np.asarray(tokens)
+    assert cross_page_image_spans(flat, items, 16) == []
+    assert cross_page_image_spans(flat.reshape(-1, 1), items, 16) is None
+    # float64 cannot tell two 62-bit sentinels apart
+    assert cross_page_image_spans(flat.astype(np.float64), items, 16) is None
+
+
+def test_spans_need_32_byte_identities():
+    tokens, items = _padded()
+    short = _identity("A")[:16]
+    # padded as the sentinels of the 16 bytes would be
+    tokens[32:40] = array("q", _compute_pad_values(short) * 2)
+    items[0].identity = short
+    assert cross_page_image_spans(tokens, items, 16) is None
+    items[0].identity = None
+    assert cross_page_image_spans(tokens, items, 16) is None
+
+
+@pytest.mark.parametrize(
+    "offset",
+    [
+        (32, 39, 0),
+        bytes([32, 39]),
+        (np.int64(32), 39),
+        (32, np.int64(39)),
+        (32.0, 39),
+        (32, 39.0),
+    ],
+)
+def test_spans_need_offsets_that_are_a_pair_of_ints(offset):
+    tokens, items = _padded()
+    # msgpack IPC turns the tuple into a list
+    items[0].offsets = [[32, 39]]
+    assert cross_page_image_spans(tokens, items, 16) == []
+    items[0].offsets = [offset]
+    assert cross_page_image_spans(tokens, items, 16) is None
+
+
+def test_no_tokens_hold_no_pad_ids():
+    assert not has_mm_pad_ids(array("q"))
+    assert not has_mm_pad_ids(array("q", [0, MM_PAD_SHIFT_VALUE - 1]))
+    assert has_mm_pad_ids(array("q", [0, MM_PAD_SHIFT_VALUE]))
+    assert _request([0], page_size=16).cache_salt is None
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_empty_media_list_binds_like_text(causal):
+    p = 16
+    req = _request([3 * p], cache_salt="tenant")
+    req.multimodal_inputs = MultimodalInputs(
+        mm_items=[], has_causal_image_positions=causal
+    )
+    req.bind_multimodal_cache_namespace(p)
+    assert req.cache_salt == "tenant"
+    req.origin_input_ids[5] = MM_PAD_SHIFT_VALUE
+    req.bind_multimodal_cache_namespace(p)
+    assert req.cache_salt == MM_PAGE_NAMESPACE + "raw:tenant"
 
 
 @pytest.mark.parametrize(
@@ -672,6 +750,9 @@ def test_causal_flag_survives_ipc_and_merging():
     assert not MultimodalProcessorOutput(mm_items=[]).has_causal_image_positions
     assert not MultimodalProcessorOutput.from_dict(
         {"mm_items": []}
+    ).has_causal_image_positions
+    assert MultimodalProcessorOutput.from_dict(
+        {"mm_items": [], "has_causal_image_positions": True}
     ).has_causal_image_positions
 
     def merged(first, second):
