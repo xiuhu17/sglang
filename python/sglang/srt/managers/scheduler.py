@@ -3396,7 +3396,13 @@ class Scheduler(
         if (
             mm_input_error is None
             and recv_req.mm_inputs is None
-            and recv_req.input_embeds is None
+            and recv_req.input_ids is not None
+            # The normal route replaces the ids of a request with input_embeds;
+            # the session route reads them.
+            and (
+                recv_req.input_embeds is None
+                or not (session_id is None or radix_native_session)
+            )
             and has_mm_pad_ids(recv_req.input_ids)
             and self.model_config.is_multimodal
         ):
