@@ -348,6 +348,7 @@ class _ForcedForward:
         self._layer_ordinals = layer_ordinals
         self._forced_layers: set[int] = set()
 
+    @timed("forcing.force_routing")
     def force_routing(
         self,
         *,
