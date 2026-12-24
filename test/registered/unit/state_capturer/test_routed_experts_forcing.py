@@ -20,7 +20,12 @@ from sglang.srt.layers.moe.topk import (
     fused_topk_softmax_torch_raw_logits,
     fused_topk_torch_native,
 )
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.scheduler_components import batch_result_processor
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.runtime_context import get_forward
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.srt.state_capturer import indexer_topk, routed_experts_forcing
@@ -924,6 +929,319 @@ class TestIndexerForcing(CustomTestCase):
         del other
         gc.collect()
         self.assertEqual(len(self.held_files()), 1)
+
+
+class TestMappedResponseRows(CustomTestCase):
+    """Under ``MAP_HELD_ENV`` a finished request returns the indexer rows its
+    commit held from a mapping of their file: the rows, dtype and shape that the
+    cache copies out without it."""
+
+    def setUp(self):
+        super().setUp()
+        enter_scope(self, published_topology())
+        self.tmp = enter_scope(self, tempfile.TemporaryDirectory())
+
+    def engine(self, maps_held=True, cache_cls=indexer_topk.NvmeMmapHostCache):
+        value = "1" if maps_held else "0"
+        with patch.dict(os.environ, {indexer_topk.MAP_HELD_ENV: value}):
+            capturer = _indexer_capturer(self.tmp, cache_cls)
+        self.addCleanup(capturer.destroy)
+        engine = _IndexerEngine(capturer)
+        set_global_routed_experts_forcing(engine.forcing)
+        indexer_topk.set_global_indexer_capturer(capturer)
+        return engine
+
+    def held_files(self):
+        return [
+            os.path.join(root, name)
+            for root, _, names in os.walk(self.tmp)
+            for name in names
+            if ".rows" in name
+        ]
+
+    @staticmethod
+    def request(engine, key, tokens, *, force_len, return_indexer_topk=True):
+        req = Req(
+            "rid",
+            "",
+            array("q", tokens),
+            SamplingParams(),
+            return_routed_experts=True,
+            return_indexer_topk=return_indexer_topk,
+            routed_experts_start_len=force_len,
+        )
+        if key is not None:
+            assert admit_forcing_request(req, key=key) is None
+        return req
+
+    @staticmethod
+    def copied_out(engine, req):
+        """The rows of the response as the cache holds them at the finish."""
+        n = len(req.origin_input_ids) + len(req.output_ids)
+        slots = engine.req_to_token[
+            req.kv.req_pool_idx, req.routed_experts_start_len : n - 1
+        ]
+        return engine.capturer.host_cache.buffer.index_select(0, slots)
+
+    @staticmethod
+    def finish(engine, req):
+        """Finish as the result processor does: the routes and their commit,
+        then the indexer rows. Returns the copies out of the cache those took."""
+        pool = SimpleNamespace(req_to_token=engine.req_to_token)
+        routes = SimpleNamespace(
+            has_host_cache=True,
+            get_topk=lambda *, req_pool_idx, seqlen, req_to_token_pool, start_len: (
+                engine.host[
+                    req_to_token_pool.req_to_token[req_pool_idx, start_len : seqlen - 1]
+                ]
+            ),
+        )
+        cache = engine.capturer.host_cache
+        processor = SimpleNamespace(req_to_token_pool=pool)
+        with (
+            patch.object(
+                batch_result_processor, "get_global_experts_capturer", lambda: routes
+            ),
+            patch.object(cache, "read_rows", wraps=cache.read_rows) as read_rows,
+        ):
+            SchedulerBatchResultProcessor._maybe_collect_routed_experts(processor, req)
+            SchedulerBatchResultProcessor._maybe_collect_indexer_topk(processor, req)
+        return read_rows.call_count
+
+    def assert_sent_as(self, rows, expected):
+        self.assertEqual(rows.dtype, expected.dtype)
+        self.assertEqual(rows.shape, expected.shape)
+        self.assertTrue(torch.equal(rows, expected))
+        sent, copied = rows.numpy(), expected.numpy()
+        self.assertEqual(sent.tobytes(), copied.tobytes())
+        self.assertEqual(sent.flags.c_contiguous, copied.flags.c_contiguous)
+        self.assertEqual(sent.flags.writeable, copied.flags.writeable)
+
+    def _session(self, engine):
+        """Two turns of a session, the first retracted and the second prefilled
+        in two chunks. Returns each turn's rows, those the cache held for it, and
+        the copies out of the cache its response took."""
+        turns = []
+        prompt = list(range(10, 16))
+        turn1 = self.request(engine, "s", prompt, force_len=0)
+        engine.extend(turn1, 0, 6)
+        turn1.output_ids.append(99)
+        engine.decode(turn1, 3)
+        engine.retract(turn1)  # rows [0, 9) are held, and forced below
+        engine.version = 1
+        engine.extend(turn1, 0, 10)
+        turn1.output_ids.append(98)
+        engine.decode(turn1, 2)
+        expected = self.copied_out(engine, turn1)  # rows [0, 12)
+        turns.append((turn1, expected, self.finish(engine, turn1)))
+
+        tokens = prompt + list(turn1.output_ids) + [7, 8, 9]
+        turn2 = self.request(engine, "s", tokens, force_len=12)
+        engine.version = 2
+        engine.extend(turn2, 0, 5)
+        engine.extend(turn2, 5, 16)
+        turn2.output_ids.append(97)
+        engine.decode(turn2, 2)
+        expected = self.copied_out(engine, turn2)  # rows [12, 18)
+        turns.append((turn2, expected, self.finish(engine, turn2)))
+        return turns
+
+    def test_mapped_rows_are_the_rows_the_cache_copies_out(self):
+        for cache_cls in (indexer_topk.NvmeMmapHostCache, _PackedHostCache):
+            with self.subTest(cache_cls.__name__):
+                mapped = self._session(self.engine(True, cache_cls))
+                copied = self._session(self.engine(False, cache_cls))
+                for (req, expected, reads), (old, old_expected, old_reads), rows in zip(
+                    mapped, copied, (12, 6), strict=True
+                ):
+                    self.assertEqual(len(expected), rows)
+                    self.assert_sent_as(req.indexer_topk, expected)
+                    self.assert_sent_as(req.indexer_topk, old.indexer_topk)
+                    self.assert_sent_as(old.indexer_topk, old_expected)
+                    self.assertEqual((reads, old_reads), (0, 1))
+                    # Neither request keeps the file past its response.
+                    for finished in (req, old):
+                        state = finished.routed_experts_forcing_state
+                        self.assertIsNone(state.committed_indexer)
+        # What the client gets: the top-k each row first attended.
+        (turn1, _, _), (turn2, _, _) = self._session(self.engine())
+        select = _IndexerEngine.selection
+        first = torch.cat(
+            [select(torch.arange(9), version=0), select(torch.arange(9, 12), version=1)]
+        )
+        self.assertTrue(torch.equal(turn1.indexer_topk, first))
+        self.assertTrue(
+            torch.equal(turn2.indexer_topk, select(torch.arange(12, 18), version=2))
+        )
+
+    def test_mapped_rows_outlive_their_file_and_their_slots(self):
+        """The response is sent after the request is freed: by then its session
+        may be evicted, its slots another request's, and the cache flushed."""
+        engine = self.engine()
+        cache = engine.capturer.host_cache
+        req = self.request(engine, "s", list(range(10, 16)), force_len=0)
+        engine.extend(req, 0, 6)
+        req.output_ids.append(99)
+        engine.decode(req, 3)
+        expected = self.copied_out(engine, req).clone()
+        self.assertEqual(self.finish(engine, req), 0)
+        rows = req.indexer_topk
+        (path,) = self.held_files()
+
+        engine.forcing.store.invalidate("s")
+        del req
+        gc.collect()
+        self.assertEqual(self.held_files(), [])
+        cache.write_rows(
+            torch.arange(64), torch.full((64, 2, 4), 77, dtype=torch.int32)
+        )
+        cache.on_flush_cache()
+        # The next file held is another file, of another name and other rows.
+        engine.version = 3
+        other = self.request(engine, "t", list(range(40, 52)), force_len=0)
+        engine.extend(other, 0, 12)
+        other.output_ids.append(1)
+        self.assertEqual(self.finish(engine, other), 0)
+        self.assertNotIn(path, self.held_files())
+
+        self.assert_sent_as(rows, expected)
+        self.assertFalse(torch.equal(other.indexer_topk[:9], expected))
+
+    def test_mapping_is_private_to_the_response(self):
+        """Nothing written to a response's rows reaches the file the session's
+        next turn is forced from."""
+        engine = self.engine()
+        cache = engine.capturer.host_cache
+        stored = torch.arange(8 * 2 * 4, dtype=torch.int32).view(8, 2, 4)
+        cache.write_rows(torch.arange(8), stored)
+        path = cache.hold_rows(torch.arange(8))
+        self.addCleanup(os.remove, path)
+
+        rows = cache.map_held_rows(path, 2, 5)
+
+        self.assert_sent_as(rows, stored[2:7].contiguous())
+        rows.fill_(-1)
+        held = torch.empty((5, 2, 4), dtype=torch.int32)
+        cache.read_held_rows(path, 2, 5, out=held)
+        self.assertTrue(torch.equal(held, stored[2:7]))
+        self.assertEqual(os.path.getsize(path), stored.numel() * 4)
+
+    def test_other_requests_copy_their_rows_out_of_the_cache(self):
+        engine = self.engine()
+        # One without a session key holds no rows.
+        keyless = self.request(engine, None, list(range(10, 16)), force_len=0)
+        # An aborted one commits none.
+        aborted = self.request(engine, "a", list(range(20, 26)), force_len=0)
+        aborted.finished_reason = FINISH_ABORT()
+        for req in (keyless, aborted):
+            engine.extend(req, 0, 6)
+            req.output_ids.append(99)
+            engine.decode(req, 3)
+            expected = self.copied_out(engine, req)
+            self.assertEqual(self.finish(engine, req), 1)
+            self.assert_sent_as(req.indexer_topk, expected)
+            self.assertEqual(self.held_files(), [])
+        # One that returns no indexer rows leaves its file to the session.
+        silent = self.request(
+            engine, "s", list(range(30, 36)), force_len=0, return_indexer_topk=False
+        )
+        engine.extend(silent, 0, 6)
+        silent.output_ids.append(99)
+        self.assertEqual(self.finish(engine, silent), 0)
+        self.assertIsNone(silent.indexer_topk)
+        self.assertIsNone(silent.routed_experts_forcing_state.committed_indexer)
+        self.assertEqual(len(self.held_files()), 1)
+
+    def test_rows_that_are_not_the_held_files_are_copied_out_of_the_cache(self):
+        engine = self.engine()
+        capturer, cache = engine.capturer, engine.capturer.host_cache
+        slots = torch.arange(1, 9)
+        cache.write_rows(slots, _IndexerEngine.selection(torch.arange(8), version=0))
+        engine.req_to_token[0, :8] = slots
+        pool = SimpleNamespace(req_to_token=engine.req_to_token)
+        committed = capturer.hold(slots[2:])  # rows [2, 8)
+
+        def get_topk(start_len, **kwargs):
+            with patch.object(cache, "read_rows", wraps=cache.read_rows) as read_rows:
+                rows = capturer.get_topk(
+                    req_pool_idx=0,
+                    seqlen=9,
+                    req_to_token_pool=pool,
+                    start_len=start_len,
+                    **kwargs,
+                )
+            self.assert_sent_as(rows, cache.buffer.index_select(0, slots[start_len:]))
+            return read_rows.call_count
+
+        self.assertEqual(get_topk(2, committed=committed), 0)
+        # A response of fewer or more rows than the file's.
+        self.assertEqual(get_topk(3, committed=committed), 1)
+        self.assertEqual(get_topk(1, committed=committed), 1)
+        self.assertEqual(get_topk(2), 1)
+        # Rows held at a retract are returned in place of the cache's.
+        held = indexer_topk.HeldIndexerRows(2)
+        held.extend(cache.hold_rows(slots[2:5]), 3)
+        self.assertEqual(get_topk(2, held=held, committed=committed), 1)
+        # A cache that does not map: the same file, copied out.
+        cache.maps_held = False
+        self.assertEqual(get_topk(2, committed=committed), 1)
+
+    def test_file_that_cannot_be_mapped_falls_back_to_the_cache(self):
+        engine = self.engine()
+        capturer, cache = engine.capturer, engine.capturer.host_cache
+        slots = torch.arange(1, 9)
+        cache.write_rows(slots, _IndexerEngine.selection(torch.arange(8), version=0))
+        engine.req_to_token[0, :8] = slots
+        pool = SimpleNamespace(req_to_token=engine.req_to_token)
+        expected = cache.buffer.index_select(0, slots)
+
+        def get_topk(committed):
+            with patch.object(cache, "read_rows", wraps=cache.read_rows) as read_rows:
+                rows = capturer.get_topk(
+                    req_pool_idx=0,
+                    seqlen=9,
+                    req_to_token_pool=pool,
+                    committed=committed,
+                )
+            self.assert_sent_as(rows, expected)
+            return read_rows.call_count
+
+        short, missing = capturer.hold(slots), capturer.hold(slots)
+        os.truncate(short.span[0], os.path.getsize(short.span[0]) - 1)
+        os.remove(missing.span[0])
+        with self.assertLogs(indexer_topk.logger, "WARNING") as logs:
+            self.assertEqual(get_topk(short), 1)
+            self.assertEqual(get_topk(missing), 1)
+        # Once: every later response would repeat it.
+        (warning,) = logs.output
+        self.assertIn("could not map held rows", warning)
+        self.assertEqual(get_topk(capturer.hold(slots)), 0)
+
+    def test_elias_fano_rows_leave_as_unsigned_words(self):
+        engine = self.engine()
+        req = self.request(engine, "s", list(range(10, 16)), force_len=0)
+        engine.extend(req, 0, 6)
+        req.output_ids.append(99)
+        engine.decode(req, 3)
+        expected = self.copied_out(engine, req)
+        engine.capturer._ef = SimpleNamespace()
+        self.assertEqual(self.finish(engine, req), 0)
+        self.assert_sent_as(req.indexer_topk, expected.view(torch.uint32))
+        self.assertEqual(req.indexer_topk.numpy().dtype, np.uint32)
+
+    def test_off_unless_set(self):
+        with patch.dict(os.environ):
+            os.environ.pop(indexer_topk.MAP_HELD_ENV, None)
+            self.assertFalse(indexer_topk.map_held_enabled())
+            capturer = _indexer_capturer(self.tmp)
+            self.addCleanup(capturer.destroy)
+            self.assertFalse(capturer.host_cache.maps_held)
+        # A cache that maps says so once, where a run's log shows it took effect.
+        with self.assertLogs(indexer_topk.logger, "INFO") as logs:
+            self.engine()
+        self.assertEqual(
+            sum("from a mapping of their file" in o for o in logs.output), 1
+        )
 
 
 class TestCreate(CustomTestCase):

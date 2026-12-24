@@ -58,16 +58,23 @@ _HOLD_LOG_INTERVAL_SECS = 60
 # fault on every page of it. The file and the held files keep the same bytes.
 RUN_IO_ENV = "SGLANG_INDEXER_NVME_RUN_IO"
 _MIN_RUN_ROWS = 16
+# Set to 1, a finished request whose commit just held the rows it returns takes
+# them from a mapping of the held file, in place of a second copy of them out
+# of the cache.
+MAP_HELD_ENV = "SGLANG_INDEXER_NVME_MAP_HELD"
 _LIBC_FALLOCATE = None
 
 
+def _env_enabled(name: str) -> bool:
+    return os.environ.get(name, "0").strip().lower() in ("1", "true", "yes", "on")
+
+
 def run_io_enabled() -> bool:
-    return os.environ.get(RUN_IO_ENV, "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-        "on",
-    )
+    return _env_enabled(RUN_IO_ENV)
+
+
+def map_held_enabled() -> bool:
+    return _env_enabled(MAP_HELD_ENV)
 
 
 def _long_runs(slots: np.ndarray, num_slots: int) -> list[tuple[int, int]]:
@@ -210,6 +217,8 @@ class NvmeMmapHostCache(BaseHostCache):
         self._fd = -1
         self._mm: Optional[mmap.mmap] = None
         self._run_io = run_io_enabled()
+        self.maps_held = map_held_enabled()
+        self._map_held_failed = False
         self._written_bytes_since_evict = 0
         self._evict_interval_bytes = (
             evict_interval_bytes
@@ -268,6 +277,12 @@ class NvmeMmapHostCache(BaseHostCache):
                 "consecutive slots with file I/O",
                 self.name,
                 _MIN_RUN_ROWS,
+            )
+        if self.maps_held:
+            logger.info(
+                "NvmeMmapHostCache[%s] returns the rows a commit held from a "
+                "mapping of their file",
+                self.name,
             )
 
     def _count_op(self, op: str, started: float) -> None:
@@ -434,6 +449,34 @@ class NvmeMmapHostCache(BaseHostCache):
             if f.readinto(out[:count].numpy()) != count * row_bytes:
                 raise ValueError(f"{path} holds fewer than {offset + count} rows")
         self._count_op("read_held_rows", started)
+
+    def map_held_rows(
+        self, path: str, offset: int, count: int
+    ) -> Optional[torch.Tensor]:
+        """Rows ``[offset, offset + count)`` of a ``hold_rows`` file as
+        ``read_rows`` returns them, without a copy: a private mapping of the
+        file, which keeps its rows after the file is removed and is unmapped
+        with the last reference to the tensor. None if the file cannot be
+        mapped or holds fewer rows."""
+        assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
+        try:
+            rows = torch.from_file(
+                path,
+                shared=False,
+                size=(offset + count) * self.num_layers * self.topk_size,
+                dtype=self.buffer.dtype,
+            )
+        except RuntimeError as error:
+            if not self._map_held_failed:
+                self._map_held_failed = True
+                logger.warning(
+                    "NvmeMmapHostCache[%s] could not map held rows, and copies "
+                    "them out of the cache instead: %s",
+                    self.name,
+                    error,
+                )
+            return None
+        return rows.view(-1, self.num_layers, self.topk_size)[offset:]
 
     def evict_page_cache(self) -> None:
         self._written_bytes_since_evict = 0
@@ -686,13 +729,27 @@ class IndexerTopkCapturer(BaseTopkCapturer):
         req_to_token_pool: ReqToTokenPool,
         start_len: int = 0,
         held: Optional[HeldIndexerRows] = None,
+        committed: Optional[FileRows] = None,
     ) -> torch.Tensor:
         """Rows ``[start_len, seqlen - 1)``: those of ``held``, which starts at
         ``start_len``, then the live rows past its end.
 
+        ``committed`` is the file the request's commit has just copied its live
+        rows up to ``seqlen - 1`` to. Where those are the rows to return, under
+        ``SGLANG_INDEXER_NVME_MAP_HELD`` they are a mapping of that file.
+
         As the host cache stores them: ``unpack_indexer_rows`` takes Elias-Fano
         rows where they are encoded.
         """
+        if (
+            committed is not None
+            and held is None
+            and len(committed) == seqlen - 1 - start_len
+            and self.host_cache.maps_held
+        ):
+            rows = self._map_committed(committed)
+            if rows is not None:
+                return self._as_sent(rows)
         split = start_len
         if held is not None:
             split = max(start_len, min(held.end, seqlen - 1))
@@ -711,6 +768,10 @@ class IndexerTopkCapturer(BaseTopkCapturer):
             raise ValueError(f"held rows cover {filled} of {num_held} positions")
         rows[num_held:] = live
         return self._as_sent(rows)
+
+    @timed("indexer.map_held")
+    def _map_committed(self, rows: FileRows) -> Optional[torch.Tensor]:
+        return self.host_cache.map_held_rows(*rows.span)
 
     def _as_sent(self, rows: torch.Tensor) -> torch.Tensor:
         """Elias-Fano words leave as ``uint32``, which tells them from top-k rows."""

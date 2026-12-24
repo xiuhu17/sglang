@@ -3,6 +3,7 @@ gets what a pickled copy delivered, in the order sent."""
 
 import asyncio
 import gc
+import os
 import pickle
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -214,7 +216,8 @@ class TestRowsOutliveTheRequest(_Sockets):
 
     TOKENS, HELD = 1024, 300
 
-    def test_rows_sent_are_those_collected(self):
+    def _request(self, seed):
+        """A capturer whose cache holds the rows of request 1, and those rows."""
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         layers, width = 2, 512
         cache = indexer_topk_mod.NvmeMmapHostCache(
@@ -245,8 +248,12 @@ class TestRowsOutliveTheRequest(_Sockets):
             req_to_token=torch.zeros((2, self.TOKENS + 1), dtype=torch.int32)
         )
         pool.req_to_token[1, : self.TOKENS] = slots
-        expected = _rows(9, self.TOKENS, layers, width)
+        expected = _rows(seed, self.TOKENS, layers, width)
         cache.write_rows(slots, torch.from_numpy(expected))
+        return capturer, cache, pool, slots, expected
+
+    def test_rows_sent_are_those_collected(self):
+        capturer, cache, pool, slots, expected = self._request(9)
         # The first rows come from a held file, the rest from the cache.
         held = indexer_topk_mod.HeldIndexerRows(0)
         held.extend(cache.hold_rows(slots[: self.HELD]), self.HELD)
@@ -271,6 +278,39 @@ class TestRowsOutliveTheRequest(_Sockets):
 
         self.assertEqual(received.indexer_topk[0].tobytes(), expected.tobytes())
         del reused
+
+    def test_mapped_rows_are_sent_as_the_cache_s_copy_of_them(self):
+        """Rows mapped from the file a commit held take the frames of the rows
+        copied out of the cache, and are those rows once the file is removed."""
+        with patch.dict(os.environ, {indexer_topk_mod.MAP_HELD_ENV: "1"}):
+            capturer, cache, pool, slots, expected = self._request(10)
+        request = dict(req_pool_idx=1, seqlen=self.TOKENS + 1, req_to_token_pool=pool)
+        copied = capturer.get_topk(**request)
+        committed = capturer.hold(slots)
+        (path, _, _) = committed.span
+        with patch.object(cache, "read_rows") as read_rows:
+            rows = capturer.get_topk(**request, committed=committed)
+        read_rows.assert_not_called()
+
+        sender = SenderWrapper(self._push())
+        sender.send_output(_output(indexer_topk=[copied.numpy()]))
+        sender.send_output(_output(indexer_topk=[rows.numpy()]))
+        # The request is freed, its session evicted, and its slots taken.
+        del rows, copied, committed
+        gc.collect()
+        self.assertFalse(os.path.exists(path))
+        cache.write_rows(slots, torch.full(expected.shape, 77, dtype=torch.int32))
+        cache.on_flush_cache()
+        other = capturer.hold(slots)
+        reused = [np.full(expected.shape, 78, dtype=np.int32) for _ in range(4)]
+
+        pull = self._pull()
+        from_cache, from_file = pull.recv_multipart(), pull.recv_multipart()
+
+        self.assertEqual(len(from_file), 3)
+        self.assertEqual(from_file, from_cache)
+        self.assertEqual(from_file[2], expected.tobytes())
+        del reused, other
 
 
 class TestReceiverRestart(_Sockets):

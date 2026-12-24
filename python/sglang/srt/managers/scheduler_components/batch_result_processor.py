@@ -264,12 +264,16 @@ class SchedulerBatchResultProcessor:
             return
         start_len = req.routed_experts_start_len
         seqlen = len(req.origin_input_ids) + len(req.output_ids_through_stop)
+        committed = None
+        if (state := req.routed_experts_forcing_state) is not None:
+            committed, state.committed_indexer = state.committed_indexer, None
         req.indexer_topk = capturer.get_topk(
             req_pool_idx=req.kv.req_pool_idx,
             seqlen=seqlen,
             req_to_token_pool=self.req_to_token_pool,
             start_len=start_len,
             held=req.held_indexer_topk,
+            committed=committed,
         )
         # Returned: remove the held files now, not when the request is freed.
         req.held_indexer_topk = None
