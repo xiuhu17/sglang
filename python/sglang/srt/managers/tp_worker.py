@@ -70,6 +70,7 @@ from sglang.srt.state_capturer.routed_experts import (
 )
 from sglang.srt.utils import MultiprocessingSerializer, broadcast_pyobj, set_random_seed
 from sglang.srt.utils.patch_torch import monkey_patch_torch_reductions
+from sglang.srt.utils.rl_overhead_timing import span
 
 if TYPE_CHECKING:
     from sglang.srt.managers.cache_controller import LayerDoneCounter
@@ -637,14 +638,15 @@ class TpModelWorker(BaseTpWorker):
                     # Replay reads restored main/indexer KV before the normal extend.
                     run_encoder_swa_replay(self, batch)
 
-            forward_batch = ForwardBatch.init_new(
-                batch if folded is None else folded.batch,
-                self.model_runner,
-                capture_hidden_mode=capture_hidden_mode,
-                return_hidden_states_before_norm=False,
-                input_ids_from_graph=input_ids_from_graph,
-                pp_loras=pp_loras,
-            )
+            with span("fwd.init_new", batch.forward_mode):
+                forward_batch = ForwardBatch.init_new(
+                    batch if folded is None else folded.batch,
+                    self.model_runner,
+                    capture_hidden_mode=capture_hidden_mode,
+                    return_hidden_states_before_norm=False,
+                    input_ids_from_graph=input_ids_from_graph,
+                    pp_loras=pp_loras,
+                )
             if folded is not None:
                 apply_folded_extend(folded, forward_batch)
         else:
@@ -669,10 +671,11 @@ class TpModelWorker(BaseTpWorker):
         )
 
         if self.pp_group.is_last_rank:
-            out = self.model_runner.forward(
-                forward_batch,
-                pp_proxy_tensors=pp_proxy_tensors,
-            )
+            with span("fwd.model", forward_batch.forward_mode):
+                out = self.model_runner.forward(
+                    forward_batch,
+                    pp_proxy_tensors=pp_proxy_tensors,
+                )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
@@ -751,9 +754,10 @@ class TpModelWorker(BaseTpWorker):
 
             if not forward_batch.is_prefill_only:
                 # For normal requests, sample the next token ids.
-                batch_result.next_token_ids = self.model_runner.sample(
-                    logits_output, forward_batch
-                )
+                with span("fwd.sample", forward_batch.forward_mode):
+                    batch_result.next_token_ids = self.model_runner.sample(
+                        logits_output, forward_batch
+                    )
             else:
                 # For prefill-only requests, create dummy token IDs on CPU
                 # The size should match the batch size (number of sequences), not total tokens
