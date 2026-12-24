@@ -771,8 +771,22 @@ def test_host_tier_that_only_buffers_keeps_every_image_request_apart():
         assert scheduler._mm_shared_cache_page_size() is None
 
 
+def test_host_memory_mode_without_a_host_tier_changes_nothing():
+    scheduler = _scheduler(page_size=256)
+    with get_context().override_server_args(hicache_host_memory_mode="buffer_only"):
+        assert scheduler._mm_shared_cache_page_size() == 256
+
+
 def test_dspark_draft_shares_like_no_draft():
     scheduler = _scheduler(page_size=256, spec_algorithm=SpeculativeAlgorithm.DSPARK)
+    with get_context().override_server_args():
+        assert scheduler._mm_shared_cache_page_size() == 256
+
+
+def test_dspark_draft_over_a_host_tier_shares_like_no_draft():
+    scheduler = _scheduler(
+        page_size=256, spec_algorithm=SpeculativeAlgorithm.DSPARK, **_HOST_TIER
+    )
     with get_context().override_server_args():
         assert scheduler._mm_shared_cache_page_size() == 256
 
@@ -795,7 +809,6 @@ def test_other_drafts_keep_every_image_request_apart(spec_algorithm):
 @pytest.mark.parametrize(
     "server_args",
     [
-        dict(hicache_host_memory_mode="buffer_only"),
         dict(language_only=True),
         dict(encoder_only=True),
         dict(attn_cp_size=2),
