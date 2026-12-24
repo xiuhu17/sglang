@@ -4165,11 +4165,12 @@ def test_full_load_back_does_not_pin_restored_ancestor_aux(
     assert core.component_has_host_value_only(parent, component)
     submissions = []
 
-    def load(host_indices, node_id, extra_pools):
+    def load(host_indices, node_id, extra_pools, on_allocated):
         assert node_id == child
         assert host_indices.tolist() == torch.cat(full_host).tolist()
         assert len(extra_pools) == 1 and extra_pools[0].nodes_to_load == [child]
         full = allocator.alloc(host_indices.numel())
+        on_allocated(full)
         for transfer in extra_pools:
             transfer.device_indices = (
                 allocator.alloc(transfer.host_indices.numel())
