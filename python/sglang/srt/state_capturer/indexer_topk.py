@@ -154,6 +154,21 @@ def _get_libc_fallocate():
         return None
 
 
+def _proc_kb(path: str, *names: str) -> list[Optional[int]]:
+    """The kB the ``/proc`` file ``path`` lists for each of ``names``; None for
+    one it does not list."""
+    found = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                name, _, rest = line.partition(":")
+                if name in names:
+                    found[name] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return [found.get(name) for name in names]
+
+
 def _punch_hole_keep_size(fd: int, nbytes: int) -> None:
     if fd < 0 or nbytes <= 0:
         return
@@ -235,6 +250,8 @@ class NvmeMmapHostCache(BaseHostCache):
             ("write_rows", "evict_page_cache", "read_rows", "read_held_rows"), 0.0
         )
         self._op_calls = dict.fromkeys(self._op_secs, 0)
+        # The longest call of each, and of ``hold_rows``, since they were logged.
+        self._op_longest = dict.fromkeys((*self._op_secs, "hold_rows"), 0.0)
         self._ops_logged_at = time.monotonic()
         self._fd = -1
         self._mm: Optional[mmap.mmap] = None
@@ -313,6 +330,7 @@ class NvmeMmapHostCache(BaseHostCache):
         now = time.monotonic()
         self._op_secs[op] += now - started
         self._op_calls[op] += 1
+        self._op_longest[op] = max(self._op_longest[op], now - started)
         if now - self._ops_logged_at >= _HOLD_LOG_INTERVAL_SECS:
             self._ops_logged_at = now
             logger.info(
@@ -323,6 +341,23 @@ class NvmeMmapHostCache(BaseHostCache):
                     for op, secs in self._op_secs.items()
                 ),
             )
+            # A call that stalls the engine does not show in the totals. The
+            # dirty pages are the machine's: a write waits once they pile up.
+            # The mapped pages are the scheduler's, of this file and its others.
+            dirty, writeback = _proc_kb("/proc/meminfo", "Dirty", "Writeback")
+            (mapped,) = _proc_kb("/proc/self/status", "RssFile")
+            logger.info(
+                "NvmeMmapHostCache[%s] longest calls since the last report: "
+                "%s; Dirty %s kB, Writeback %s kB, RssFile %s kB",
+                self.name,
+                ", ".join(
+                    f"{secs:.3f} s {op}" for op, secs in self._op_longest.items()
+                ),
+                dirty,
+                writeback,
+                mapped,
+            )
+            self._op_longest = dict.fromkeys(self._op_longest, 0.0)
 
     # HiCache's host pool holds more slots than the device pool, and this cache
     # is on disk because a row per device slot does not fit host memory.
@@ -450,6 +485,9 @@ class NvmeMmapHostCache(BaseHostCache):
         now = time.monotonic()
         self._num_held_rows += cache_pool_idx.numel()
         self._hold_secs += now - started
+        self._op_longest["hold_rows"] = max(
+            self._op_longest["hold_rows"], now - started
+        )
         if now - self._hold_logged_at >= _HOLD_LOG_INTERVAL_SECS:
             self._hold_logged_at = now
             logger.info(

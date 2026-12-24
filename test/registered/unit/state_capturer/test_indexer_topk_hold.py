@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, mock_open, patch
 
 import numpy as np
 import torch
@@ -28,6 +28,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 LAYERS, WIDTH, PROMPT = 2, 4, 6
+# The caches of the random operations: a row of 60 bytes, which no page is a
+# multiple of.
+MODEL_SLOTS, MODEL_LAYERS, MODEL_WIDTH = 2048, 3, 5
 
 
 class _PackedHostCache(mod.NvmeMmapHostCache):
@@ -595,7 +598,145 @@ class TestIndexerTopkHold(unittest.TestCase):
                 "read_held_rows": 1,
             },
         )
-        self.assertRegex(logs.output[-1], r"has spent .* s in 1 write_rows, ")
+        self.assertRegex(logs.output[-2], r"has spent .* s in 1 write_rows, ")
+        # The longest call of each since the last report, then counted afresh.
+        self.assertRegex(
+            logs.output[-1],
+            r"longest calls since the last report: \d+\.\d{3} s write_rows, "
+            r"\d+\.\d{3} s evict_page_cache, \d+\.\d{3} s read_rows, "
+            r"\d+\.\d{3} s read_held_rows, \d+\.\d{3} s hold_rows; "
+            r"Dirty (\d+|None) kB, Writeback (\d+|None) kB, RssFile (\d+|None) kB$",
+        )
+        self.assertEqual(set(cache._op_longest.values()), {0.0})
+        cache._ops_logged_at = 0.0
+        with (
+            patch.object(mod.time, "monotonic", side_effect=[100.0, 100.25]),
+            self.assertLogs(mod.logger, "INFO") as logs,
+        ):
+            cache.read_rows(torch.tensor([1]))
+        self.assertIn("0.250 s read_rows, ", logs.output[-1])
+        self.assertIn("0.000 s write_rows, ", logs.output[-1])
+
+    def test_proc_kb(self):
+        text = "MemTotal:  100 kB\nDirty:      12 kB\nWriteback:   0 kB\nBad\n"
+        with patch("builtins.open", mock_open(read_data=text)) as opened:
+            self.assertEqual(
+                mod._proc_kb("/proc/meminfo", "Dirty", "Writeback", "Missing"),
+                [12, 0, None],
+            )
+        opened.assert_called_once_with("/proc/meminfo")
+        with patch("builtins.open", side_effect=OSError):
+            self.assertEqual(mod._proc_kb("/proc/self/status", "RssFile"), [None])
+
+    def model_cache(self, name, **env):
+        with patch.dict(os.environ, env):
+            cache = mod.NvmeMmapHostCache(
+                MODEL_SLOTS,
+                MODEL_LAYERS,
+                MODEL_WIDTH,
+                name,
+                cache_dir=self.tmp.name,
+                # An eviction every few writes.
+                evict_interval_bytes=96 * MODEL_LAYERS * MODEL_WIDTH * 4,
+            )
+        self.addCleanup(cache.destroy)
+        return cache
+
+    def check_random_operations(self, caches, seed, steps=120):
+        """Run ``caches`` through the same random writes, holds, reads, retracts,
+        evictions and flushes, against an array of what each slot holds: a read
+        returns the rows last written, and a held file keeps the rows its slots
+        had at the hold whatever is written, evicted or flushed after it."""
+        rng = np.random.default_rng(seed)
+        model = np.zeros((MODEL_SLOTS, MODEL_LAYERS, MODEL_WIDTH), dtype=np.int32)
+        held = []  # per hold: its file in each cache, and the rows at the hold
+
+        def some_slots():
+            kind = rng.integers(3)
+            if kind == 0:  # a prefill's run
+                count = int(rng.integers(1, 160))
+                first = int(rng.integers(0, MODEL_SLOTS - count))
+                return np.arange(first, first + count)
+            if kind == 1:  # a decode forward's rows
+                return rng.choice(
+                    MODEL_SLOTS, size=int(rng.integers(1, 48)), replace=False
+                )
+            firsts = rng.choice(MODEL_SLOTS // 64, size=3, replace=False) * 64
+            return np.concatenate(
+                [np.arange(f, f + rng.integers(1, 64)) for f in firsts]
+            )
+
+        def write(slots):
+            rows = rng.integers(-(2**31), 2**31, (len(slots), *model.shape[1:]))
+            rows = rows.astype(np.int32)
+            for cache in caches:
+                cache.write_rows(torch.from_numpy(slots), torch.from_numpy(rows))
+            model[slots] = rows
+
+        def hold(slots):
+            paths = [cache.hold_rows(torch.from_numpy(slots)) for cache in caches]
+            held.append((paths, model[slots].copy()))
+
+        ops = ["write", "hold", "read", "read_held", "map", "retract", "evict", "flush"]
+        for step in range(steps):
+            op = rng.choice(ops, p=[0.42, 0.14, 0.12, 0.07, 0.07, 0.10, 0.05, 0.03])
+            if op == "write":
+                write(some_slots())
+            elif op == "hold":
+                # A request's rows, some of them listed twice.
+                slots = some_slots()
+                hold(rng.permutation(np.concatenate([slots, slots[::3]])))
+            elif op == "read":
+                slots = some_slots()
+                for cache in caches:
+                    rows = cache.read_rows(torch.from_numpy(slots)).numpy()
+                    self.assertTrue(np.array_equal(rows, model[slots]), (step, op))
+            elif op in ("read_held", "map") and held:
+                paths, rows = held[int(rng.integers(len(held)))]
+                offset = int(rng.integers(len(rows)))
+                count = int(rng.integers(1, len(rows) - offset + 1))
+                for cache, path in zip(caches, paths):
+                    if op == "map":
+                        got = cache.map_held_rows(path, offset, count)
+                    else:
+                        got = torch.empty((count, *model.shape[1:]), dtype=torch.int32)
+                        cache.read_held_rows(path, offset, count, got)
+                    self.assertTrue(
+                        np.array_equal(got.numpy(), rows[offset : offset + count]),
+                        (step, op),
+                    )
+            elif op == "retract":
+                # The retracted request's slots are freed and taken again.
+                slots = some_slots()
+                hold(slots)
+                write(slots)
+            elif op == "evict":
+                for cache in caches:
+                    cache.evict_page_cache()
+            elif op == "flush":
+                for cache in caches:
+                    cache.on_flush_cache()
+                # A flush empties the file where the file system punches holes.
+                model[:] = caches[0].buffer.numpy()
+            for cache in caches:
+                self.assertTrue(np.array_equal(cache.buffer.numpy(), model), (step, op))
+                on_disk = os.pread(cache._fd, cache._nbytes, 0)
+                self.assertEqual(on_disk, model.tobytes(), (step, op))
+            for paths, rows in held:
+                for path in paths:
+                    with open(path, "rb") as f:
+                        self.assertEqual(f.read(), rows.tobytes(), (step, op, path))
+        return len(held)
+
+    def test_random_operations_keep_the_rows_of_a_hold(self):
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                caches = [
+                    self.model_cache(f"plain{seed}", **{mod.RUN_IO_ENV: "0"}),
+                    self.model_cache(f"runs{seed}", **{mod.RUN_IO_ENV: "1"}),
+                ]
+                self.assertGreater(self.check_random_operations(caches, seed), 10)
+                self.assertGreater(caches[0]._op_calls["evict_page_cache"], 10)
 
     def test_release_req_snapshots_before_the_release(self):
         engine = self.engine()
