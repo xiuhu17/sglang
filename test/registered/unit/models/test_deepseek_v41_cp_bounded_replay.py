@@ -455,7 +455,7 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
             "enable_return_indexer_topk": "returning the indexer top-k",
         }
         for returned in (None, *captures):
-            for requested in (True, None):
+            for requested in (True, None, False):
                 cfg = SimpleNamespace(
                     enable_encoder_swa_bounded_replay=False,
                     dsv4_attn_backend="auto",
@@ -508,7 +508,7 @@ class TestCpBoundedReplayConfiguration(CustomTestCase):
                             deepseek_v4_hook.validate_deepseek_v41_features(server_args)
                         continue
                     deepseek_v4_hook.validate_deepseek_v41_features(server_args)
-                    if requested:
+                    if requested is not None:
                         resolve.assert_not_called()
                     else:
                         resolve.assert_called_once_with(
