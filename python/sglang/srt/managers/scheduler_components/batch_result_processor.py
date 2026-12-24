@@ -53,7 +53,7 @@ from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
     get_global_routed_experts_forcing,
 )
-from sglang.srt.utils.rl_overhead_timing import timed
+from sglang.srt.utils.rl_overhead_timing import span, timed
 
 if TYPE_CHECKING:
     from sglang.srt.beam_search.coordinator import BeamCoordinator
@@ -412,6 +412,7 @@ class SchedulerBatchResultProcessor:
             stream_reqs, batch.return_logprob, skip_stream_req
         )
 
+    @timed("result.process_prefill")
     def process_batch_result_prefill(
         self,
         batch: ScheduleBatch,
@@ -426,7 +427,8 @@ class SchedulerBatchResultProcessor:
 
         if self.is_generation:
             if result.copy_done is not None:
-                result.copy_done.synchronize()
+                with span("result.wait_forward", batch.forward_mode):
+                    result.copy_done.synchronize()
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -1181,13 +1183,15 @@ class SchedulerBatchResultProcessor:
             batch.reqs, batch.return_logprob, is_idle_batch=True
         )
 
+    @timed("result.process_decode")
     def process_batch_result_decode(
         self,
         batch: ScheduleBatch,
         result: GenerationBatchResult,
     ):
         if result.copy_done is not None:
-            result.copy_done.synchronize()
+            with span("result.wait_forward", batch.forward_mode):
+                result.copy_done.synchronize()
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output

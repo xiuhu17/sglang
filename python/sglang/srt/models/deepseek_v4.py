@@ -327,6 +327,24 @@ def _is_fused_mhc_post_pre_enabled_xpu() -> bool:
     return False
 
 
+def _rewrite_hc_weight_parts(current, fresh):
+    """The compensated-mHC split to keep after a refresh: ``fresh`` on the first
+    one, afterwards ``current`` holding ``fresh``'s values. Captured CUDA graphs
+    read the split through the addresses of the first one, so a weight update
+    rewrites those tensors instead of replacing them."""
+    if current is None or fresh is None:
+        return fresh
+    assert len(current) == len(fresh), (len(current), len(fresh))
+    for old, new in zip(current, fresh):
+        assert (old.shape, old.dtype, old.device) == (
+            new.shape,
+            new.dtype,
+            new.device,
+        ), "an mHC mixing weight changed its shape, dtype or device after startup"
+        old.copy_(new)
+    return current
+
+
 # FlashInfer's mhc_pre_big_fuse only accepts these split-K counts.
 _FLASHINFER_MHC_PRE_SPLITS = (1, 2, 4, 8, 16)
 
@@ -3428,8 +3446,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
         from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
         # The original FP32 parameters stay intact for small rows and invariant mode.
-        self._hc_attn_tf32_parts = self._hc_ffn_tf32_parts = None
-        self._hc_attn_bf16_parts = self._hc_ffn_bf16_parts = None
+        attn_tf32_parts = ffn_tf32_parts = None
+        attn_bf16_parts = ffn_bf16_parts = None
         if (
             self.hc_pre_from_prev_sublayer
             and (
@@ -3449,8 +3467,8 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                 # SM120 takes the same pure-Triton route: the tf32 branch below
                 # is less accurate on this card, and it builds parts at every
                 # row count.
-                self._hc_attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
-                self._hc_ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
+                attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
+                ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
             else:
                 from sglang.kernels.ops.layernorm.mhc import split_tf32_hc_weight
                 from sglang.srt.layers.deep_gemm_wrapper.configurer import (
@@ -3461,18 +3479,30 @@ class DeepseekV4DecoderLayerBase(nn.Module):
                     import deep_gemm
 
                     if callable(getattr(deep_gemm, "tf32_hc_prenorm_gemm", None)):
-                        self._hc_attn_tf32_parts = split_tf32_hc_weight(
-                            self.hc_attn_fn.data
-                        )
-                        self._hc_ffn_tf32_parts = split_tf32_hc_weight(
-                            self.hc_ffn_fn.data
-                        )
-                        self._hc_attn_bf16_parts = split_bf16_hc_weight(
-                            self.hc_attn_fn.data
-                        )
-                        self._hc_ffn_bf16_parts = split_bf16_hc_weight(
-                            self.hc_ffn_fn.data
-                        )
+                        attn_tf32_parts = split_tf32_hc_weight(self.hc_attn_fn.data)
+                        ffn_tf32_parts = split_tf32_hc_weight(self.hc_ffn_fn.data)
+                        attn_bf16_parts = split_bf16_hc_weight(self.hc_attn_fn.data)
+                        ffn_bf16_parts = split_bf16_hc_weight(self.hc_ffn_fn.data)
+        for name, fresh in (
+            ("_hc_attn_tf32_parts", attn_tf32_parts),
+            ("_hc_ffn_tf32_parts", ffn_tf32_parts),
+            ("_hc_attn_bf16_parts", attn_bf16_parts),
+            ("_hc_ffn_bf16_parts", ffn_bf16_parts),
+        ):
+            setattr(
+                self, name, _rewrite_hc_weight_parts(getattr(self, name, None), fresh)
+            )
+        # A direct update writes the parameters and skips this refresh.
+        self._direct_weight_update_error = (
+            None
+            if attn_tf32_parts is None and attn_bf16_parts is None
+            else (
+                "Direct weight updates are not supported while compensated mHC "
+                "weight splits are active: they skip post_load_weights, which "
+                "rewrites the splits. Use a load format that runs it, or restart "
+                "with SGLANG_OPT_DEEPGEMM_HC_PRENORM=0."
+            )
+        )
         if self.hc_pre_from_prev_sublayer:
             self._init_hyper_connections()
         # The fuse gates and boundaries snapshot load-time facts; weight updates

@@ -313,6 +313,62 @@ def test_deepgemm_prenorm_dual_matches_two_calls(num_tokens):
         assert torch.equal(a, b)
 
 
+def test_mix_projection_launch_shape_by_device():
+    from unittest.mock import patch
+
+    if mhc._is_hip:
+        pytest.skip("CUDA launch shapes")
+    device = torch.device("cuda", 0)
+    for capability, small, large in [
+        ((10, 0), (16, 4), (16, 2)),
+        ((10, 3), (16, 4), (32, 4)),
+        ((9, 0), (16, 4), (32, 4)),
+    ]:
+        mhc._hc_mix_two_warps_device.cache_clear()
+        with patch.object(torch.cuda, "get_device_capability", return_value=capability):
+            assert mhc._launch_shape_for(8, device) == (8, 4)
+            assert mhc._launch_shape_for(63, device) == small
+            assert mhc._launch_shape_for(64, device) == (16, large[1])
+            assert mhc._launch_shape_for(8192, device) == large
+            with patch.object(mhc, "is_batch_invariant_mode_enabled", lambda: True):
+                assert mhc._launch_shape_for(64, device) == (16, 4)
+                assert mhc._launch_shape_for(8192, device) == (32, 4)
+    mhc._hc_mix_two_warps_device.cache_clear()
+    assert mhc._launch_shape_for(8192, torch.device("cpu")) == (32, 4)
+
+
+@pytest.mark.parametrize(
+    "num_tokens", [64, 65, 100, 128, 500, 2048, 2049, 2100, 4096, 5000, 8192]
+)
+def test_mix_projection_launch_shape_keeps_every_bit(num_tokens):
+    """A B200 launches the projection of 64 rows or more with 2 warps: the
+    batch equals the 4-warp launch, and its rows a batch below 64 rows."""
+    from unittest.mock import patch
+
+    if not (
+        torch.cuda.is_available() and torch.cuda.get_device_capability() == (10, 0)
+    ):
+        pytest.skip("SM100 only")
+    torch.manual_seed(11 + num_tokens)
+    x = torch.randn(num_tokens, 20480, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(24, 20480, device="cuda") * 0.01
+    scale = torch.tensor([0.5, 0.25, 0.25], device="cuda")
+    base = torch.randn(24, device="cuda")
+    args = (w, scale, base, 4, 20, 1e-6, 1e-6)
+    assert mhc._launch_shape_for(num_tokens, x.device) == (16, 2)
+    actual = mhc.hc_mix_stats_sinkhorn(x, *args)
+
+    def four_warps(m, device):
+        return mhc._block_m_for(m), mhc._HC_MIX_NUM_WARPS
+
+    with patch.object(mhc, "_launch_shape_for", side_effect=four_warps):
+        expected = mhc.hc_mix_stats_sinkhorn(x, *args)
+    below = mhc.hc_mix_stats_sinkhorn(x[-63:], *args)
+    for a, b, c in zip(actual, expected, below):
+        assert torch.equal(a, b)
+        assert torch.equal(a[-63:], c)
+
+
 @pytest.mark.parametrize("num_tokens", [32, 33, 256, 257, 4095, 4096])
 def test_blackwell_compensated_mhc(num_tokens):
     """Blackwell takes the BF16x3 projection up to 256 rows (not on SM107) and

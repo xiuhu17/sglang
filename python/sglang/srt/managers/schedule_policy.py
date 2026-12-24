@@ -167,6 +167,9 @@ def estimate_prefill_extend_tile_metrics(
 
 # Bound matching work and cross-batch overtaking without a new server argument.
 BOUNDED_LPM_WINDOW_SIZE = 64
+# Past WAITING_QUEUE_PREFIX_MATCH_MAX waiting requests, shortest-prefill-first
+# matches this many from the head and this many not matched yet in a pass.
+SHORTEST_PREFILL_MATCH_WINDOW = 64
 
 
 class CacheAwarePolicy(Enum):
@@ -324,7 +327,12 @@ class SchedulePolicy:
                 )
         elif isinstance(policy, CacheAwarePolicy):
             temporary_deprioritized = self._compute_prefix_matches(
-                waiting_queue, policy
+                (
+                    self._shortest_prefill_match_window(waiting_queue, processed_tokens)
+                    if policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+                    else waiting_queue
+                ),
+                policy,
             )
             if policy == CacheAwarePolicy.LPM:
                 SchedulePolicy._sort_by_longest_prefix(
@@ -507,7 +515,9 @@ class SchedulePolicy:
         return self.policy
 
     def waiting_queue_prefix_matched(self, waiting_queue: List[Req]) -> bool:
-        if self._bounded_active:
+        if self._bounded_active or self._bounds_shortest_prefill_matching(
+            waiting_queue
+        ):
             return False
         policy = self._determine_active_policy(waiting_queue)
         return (
@@ -622,6 +632,35 @@ class SchedulePolicy:
             self._shortest_prefill_work(r)
             - self.shortest_prefill_aging_factor * waited_tokens
         )
+
+    def _bounds_shortest_prefill_matching(self, waiting_queue: List[Req]) -> bool:
+        """Whether a shortest-prefill-first pass matches only part of the queue."""
+        return (
+            self.policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+            and len(waiting_queue) > WAITING_QUEUE_PREFIX_MATCH_MAX
+            and not self.tree_cache.supports_fast_match_prefix()
+        )
+
+    def _shortest_prefill_match_window(
+        self, waiting_queue: List[Req], processed_tokens: int
+    ) -> List[Req]:
+        """The requests shortest-prefill-first matches in this pass. A match
+        walks the whole prompt, so a long queue matches only its head by the
+        work the last match left and the newest requests not matched since they
+        joined; the rest rank by that work until they reach the head. Admission
+        matches again, so a stale rank costs order, never a wrong prefix."""
+        if not self._bounds_shortest_prefill_matching(waiting_queue):
+            return waiting_queue
+        # Read before the sort, while the joins of this pass are still at the
+        # back: newest first, as a follow-up turn finds its prefix while warm.
+        unmatched = [r for r in reversed(waiting_queue) if r.last_node is None]
+        self._sort_by_shortest_prefill(
+            waiting_queue, set(), processed_tokens=processed_tokens
+        )
+        head = waiting_queue[:SHORTEST_PREFILL_MATCH_WINDOW]
+        in_head = {id(r) for r in head}
+        unmatched = [r for r in unmatched if id(r) not in in_head]
+        return head + unmatched[:SHORTEST_PREFILL_MATCH_WINDOW]
 
     def _sort_by_shortest_prefill(
         self,
