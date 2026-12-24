@@ -1,8 +1,11 @@
 """A retracted request returns the indexer rows it captured before the retract."""
 
 import gc
+import mmap
 import os
 import tempfile
+import threading
+import time
 import unittest
 from array import array
 from types import SimpleNamespace
@@ -31,6 +34,7 @@ LAYERS, WIDTH, PROMPT = 2, 4, 6
 # The caches of the random operations: a row of 60 bytes, which no page is a
 # multiple of.
 MODEL_SLOTS, MODEL_LAYERS, MODEL_WIDTH = 2048, 3, 5
+MODEL_ROW = MODEL_LAYERS * MODEL_WIDTH * 4
 
 
 class _PackedHostCache(mod.NvmeMmapHostCache):
@@ -38,6 +42,31 @@ class _PackedHostCache(mod.NvmeMmapHostCache):
 
     def write_rows(self, out_cache_loc, topk, **kwargs):
         super().write_rows(out_cache_loc, -topk, **kwargs)
+
+
+class _AllColdHostCache(mod.NvmeMmapHostCache):
+    """Takes every block for cold: a round drops the rows just written too."""
+
+    def _cold_blocks(self):
+        return np.arange(self._block_round.size)
+
+
+class _Mapping:
+    """A cache's mapping, which lists its ``madvise`` calls with the cache's
+    other calls."""
+
+    def __init__(self, mm, name, calls):
+        self._mm, self._name, self._calls = mm, name, calls
+        self._scheduler = threading.current_thread()
+
+    def madvise(self, advice, *args):
+        assert advice == mmap.MADV_DONTNEED
+        in_scheduler = threading.current_thread() is self._scheduler
+        self._calls.append(("madvise", self._name, in_scheduler, *args))
+        return self._mm.madvise(advice, *args)
+
+    def close(self):
+        return self._mm.close()
 
 
 class _Engine:
@@ -737,6 +766,631 @@ class TestIndexerTopkHold(unittest.TestCase):
                 ]
                 self.assertGreater(self.check_random_operations(caches, seed), 10)
                 self.assertGreater(caches[0]._op_calls["evict_page_cache"], 10)
+
+    def background_cache(self, name="bg", cls=mod.NvmeMmapHostCache, **kwargs):
+        """A cache with ``BACKGROUND_EVICT_ENV`` set, of blocks of a page; of
+        sixteen blocks, and with no eviction but the test's, unless told."""
+        patcher = patch.object(mod, "_EVICT_BLOCK_BYTES", mmap.PAGESIZE)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        kwargs.setdefault("evict_interval_bytes", 0)
+        num_slots = kwargs.pop("num_slots", 16 * mmap.PAGESIZE // MODEL_ROW)
+        env = {mod.BACKGROUND_EVICT_ENV: "1", **kwargs.pop("env", {})}
+        with patch.dict(os.environ, env):
+            cache = cls(
+                num_slots,
+                MODEL_LAYERS,
+                MODEL_WIDTH,
+                name,
+                cache_dir=self.tmp.name,
+                **kwargs,
+            )
+        self.addCleanup(cache.destroy)
+        self.assertTrue(cache._background_evict)
+        return cache
+
+    @staticmethod
+    def slot_in(block):
+        """The first slot whose row begins in ``block``, where the row also ends."""
+        return -(-block * mmap.PAGESIZE // MODEL_ROW)
+
+    @staticmethod
+    def rows_of(count, value):
+        return torch.full((count, MODEL_LAYERS, MODEL_WIDTH), value, dtype=torch.int32)
+
+    def record_calls(self, *caches):
+        """List the calls that evict ``caches``, as they are made: the call, the
+        cache, whether the scheduler's thread makes it, and what it is given."""
+        calls = []
+        names = {cache._fd: cache.name for cache in caches}
+        scheduler = threading.current_thread()
+
+        def recorded(call, real):
+            def record(fd, *args):
+                in_scheduler = threading.current_thread() is scheduler
+                calls.append((call, names[fd], in_scheduler, *args))
+                return real(fd, *args)
+
+            return record
+
+        for call in ("fdatasync", "posix_fadvise"):
+            patcher = patch.object(mod.os, call, recorded(call, getattr(os, call)))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        for cache in caches:
+            cache._mm = _Mapping(cache._mm, cache.name, calls)
+        return calls
+
+    def hold_flush(self, order):
+        """Make the flush of an eviction wait for the event returned, and note
+        in ``order`` when it is done."""
+        release = threading.Event()
+        real = os.fdatasync
+
+        def fdatasync(fd):
+            release.wait(30)
+            real(fd)
+            order.append("flushed")
+
+        patcher = patch.object(mod.os, "fdatasync", fdatasync)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(release.set)
+        return release
+
+    def started_threads(self):
+        started = []
+        real = threading.Thread.start
+
+        def start(thread):
+            started.append(thread)
+            real(thread)
+
+        patcher = patch.object(mod.threading.Thread, "start", start)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    def test_background_eviction_is_off_unless_set(self):
+        with patch.dict(os.environ):
+            os.environ.pop(mod.BACKGROUND_EVICT_ENV, None)
+            self.assertFalse(mod.background_evict_enabled())
+            cache = self.engine().cache
+        self.assertFalse(cache._background_evict)
+        self.assertNotIn("evict_thread", cache._op_secs)
+        self.assertFalse(hasattr(cache, "_block_round"))
+        with patch.dict(os.environ, {mod.BACKGROUND_EVICT_ENV: "1"}):
+            self.assertTrue(mod.background_evict_enabled())
+            # A cache told not to, and one with no file to evict.
+            told = mod.NvmeMmapHostCache(
+                4,
+                LAYERS,
+                WIDTH,
+                "told",
+                cache_dir=self.tmp.name,
+                background_evict=False,
+            )
+            self.addCleanup(told.destroy)
+            empty = mod.NvmeMmapHostCache(
+                0, LAYERS, WIDTH, "empty", cache_dir=self.tmp.name
+            )
+            self.addCleanup(empty.destroy)
+        self.assertFalse(told._background_evict)
+        self.assertFalse(empty._background_evict)
+
+    def test_background_eviction_takes_an_eviction_interval(self):
+        started = self.started_threads()
+        caches = [
+            self.background_cache("zero", evict_interval_bytes=0),
+            self.background_cache(
+                "unset",
+                evict_interval_bytes=None,
+                env={"SGLANG_INDEXER_NVME_EVICT_BYTES": "0"},
+            ),
+        ]
+        for cache in caches:
+            for first in range(0, 256, 32):
+                cache.write_rows(
+                    torch.arange(first, first + 32), self.rows_of(32, first)
+                )
+            self.assertIsNone(cache._evictor)
+        self.assertEqual(started, [])
+
+    def test_block_ranges(self):
+        with patch.object(mod, "_EVICT_BLOCK_BYTES", 10):
+            self.assertEqual(mod._block_ranges(np.array([], dtype=np.int64), 95), [])
+            self.assertEqual(
+                mod._block_ranges(np.array([0, 1, 2, 5, 7, 8]), 95),
+                [(0, 30), (50, 10), (70, 20)],
+            )
+            # The last block ends with the file.
+            self.assertEqual(
+                mod._block_ranges(np.array([4, 8, 9]), 95), [(40, 10), (80, 15)]
+            )
+            self.assertEqual(mod._block_ranges(np.array([9]), 95), [(90, 5)])
+
+    def test_background_eviction_notes_the_blocks_of_a_row(self):
+        cache = self.background_cache()
+
+        def noted(of=cache):
+            blocks = np.flatnonzero(of._block_round).tolist()
+            of._block_round[:] = 0
+            return blocks
+
+        # A row over the end of a block, and the last row, from the end.
+        cache.write_rows(
+            torch.tensor([mmap.PAGESIZE // MODEL_ROW, -1]), self.rows_of(2, 1)
+        )
+        self.assertEqual(noted(), [0, 1, 15])
+        # A row from the end of a file that ends half way through a block.
+        half = self.background_cache(
+            "half", num_slots=31 * mmap.PAGESIZE // (2 * MODEL_ROW)
+        )
+        slots = torch.tensor([-(3 * mmap.PAGESIZE // (4 * MODEL_ROW))])
+        half.write_rows(slots, self.rows_of(1, 1))
+        self.assertEqual(noted(half), [14])
+        slots = torch.tensor([self.slot_in(4), self.slot_in(7)], dtype=torch.int32)
+        cache.read_rows(slots)
+        self.assertEqual(noted(), [4, 7])
+        cache.hold_rows(slots)
+        self.assertEqual(noted(), [4, 7])
+        # A run of rows, written to the file.
+        first = self.slot_in(9)
+        run = torch.arange(first, first + 2 * mmap.PAGESIZE // MODEL_ROW)
+        with patch.object(cache, "_run_io", True):
+            cache.write_rows(run, self.rows_of(len(run), 2))
+            self.assertEqual(noted(), [9, 10, 11])
+            cache.hold_rows(run)
+            self.assertEqual(noted(), [9, 10, 11])
+        # A mask names no slot: every block.
+        mask = torch.zeros(cache.num_tokens, dtype=torch.bool)
+        mask[3] = True
+        cache.write_rows(mask, self.rows_of(1, 3))
+        self.assertTrue(cache._block_round.all())
+        self.assertEqual(cache.buffer[3, 0, 0], 3)
+
+        # A row of twelve blocks.
+        long = mod.NvmeMmapHostCache(
+            4,
+            3,
+            mmap.PAGESIZE,
+            "long",
+            cache_dir=self.tmp.name,
+            evict_interval_bytes=0,
+            background_evict=True,
+        )
+        self.addCleanup(long.destroy)
+        long.write_rows(
+            torch.tensor([1]), torch.ones((1, 3, mmap.PAGESIZE), dtype=torch.int32)
+        )
+        self.assertEqual(
+            np.flatnonzero(long._block_round).tolist(), list(range(12, 24))
+        )
+
+    def test_background_eviction_raises_what_the_mapping_raises(self):
+        caches = [
+            self.model_cache("off", **{mod.BACKGROUND_EVICT_ENV: "0"}),
+            self.background_cache(),
+        ]
+        beyond = torch.tensor([3, 10**6])
+        raised = []
+        for cache in caches:
+            for call in (
+                lambda: cache.write_rows(beyond, self.rows_of(2, 1)),
+                lambda: cache.read_rows(beyond),
+                lambda: cache.hold_rows(beyond),
+            ):
+                with self.assertRaises(Exception) as context:
+                    call()
+                raised.append(type(context.exception))
+        self.assertEqual(raised[:3], raised[3:])
+        # Nothing is noted of a call that raises.
+        self.assertFalse(caches[1]._block_round.any())
+
+    def test_background_eviction_drops_a_block_untouched_for_two_rounds(self):
+        cache = self.background_cache()
+        calls = self.record_calls(cache)
+        page = mmap.PAGESIZE
+
+        def round_of_calls():
+            del calls[:]
+            cache.evict_page_cache()
+            cache._evictor.join()
+            return list(calls)
+
+        def dropped(*blocks):
+            """The scheduler unmaps the blocks, and the thread flushes the file
+            and frees them."""
+            return [
+                *[("madvise", "bg", True, block * page, page) for block in blocks],
+                ("fdatasync", "bg", False),
+                *[
+                    (
+                        "posix_fadvise",
+                        "bg",
+                        False,
+                        block * page,
+                        page,
+                        os.POSIX_FADV_DONTNEED,
+                    )
+                    for block in blocks
+                ],
+            ]
+
+        self.assertEqual(os.POSIX_FADV_DONTNEED, os.POSIX_FADV_DONTNEED)
+        cache.write_rows(torch.tensor([self.slot_in(3)]), self.rows_of(1, 3))
+        self.assertEqual(round_of_calls(), dropped())
+        cache.write_rows(
+            torch.tensor([self.slot_in(5), self.slot_in(6)]), self.rows_of(2, 5)
+        )
+        self.assertEqual(round_of_calls(), dropped())
+        cache.read_rows(torch.tensor([self.slot_in(9)]))
+        # Written before the first round, and not touched in the two since.
+        self.assertEqual(round_of_calls(), dropped(3))
+        path = cache.hold_rows(torch.tensor([self.slot_in(5)]))
+        self.assertEqual(round_of_calls(), dropped(6))
+        self.assertEqual(round_of_calls(), dropped(9))
+        self.assertEqual(round_of_calls(), dropped(5))
+        self.assertEqual(round_of_calls(), dropped())
+        self.assertFalse(cache._block_round.any())
+        self.assertEqual(
+            (cache._round, cache._cold_ranges, cache._cold_bytes), (8, 4, 4 * page)
+        )
+        self.assertEqual(cache._op_calls["evict_page_cache"], 7)
+        self.assertEqual(cache._op_calls["evict_thread"], 6)
+        # The rows are the file's whatever was dropped.
+        slots = torch.tensor([self.slot_in(block) for block in (3, 5, 6, 9)])
+        self.assertEqual(cache.read_rows(slots)[:, 0, 0].tolist(), [3, 5, 5, 0])
+        held = torch.empty((1, MODEL_LAYERS, MODEL_WIDTH), dtype=torch.int32)
+        cache.read_held_rows(path, 0, 1, held)
+        self.assertTrue(torch.equal(held, self.rows_of(1, 5)))
+        # Two blocks side by side are one range.
+        cache.write_rows(
+            torch.tensor([self.slot_in(7), self.slot_in(8)]), self.rows_of(2, 7)
+        )
+        cache._block_round[[3, 5, 6, 9]] = 0
+        round_of_calls()
+        round_of_calls()
+        self.assertEqual(
+            round_of_calls(),
+            [
+                ("madvise", "bg", True, 7 * page, 2 * page),
+                ("fdatasync", "bg", False),
+                (
+                    "posix_fadvise",
+                    "bg",
+                    False,
+                    7 * page,
+                    2 * page,
+                    os.POSIX_FADV_DONTNEED,
+                ),
+            ],
+        )
+
+    def test_background_eviction_logs_its_rounds(self):
+        with self.assertLogs(mod.logger, "INFO") as logs:
+            cache = self.background_cache()
+        self.assertRegex(
+            logs.output[-1],
+            rf"flushes in a thread, on Linux \S+, and drops the blocks of "
+            rf"{mmap.PAGESIZE} bytes untouched for two rounds$",
+        )
+        cache.write_rows(torch.tensor([self.slot_in(1)]), self.rows_of(1, 1))
+        for _ in range(2):
+            cache.evict_page_cache()
+            cache._evictor.join()
+        cache._ops_logged_at = 0.0
+        with self.assertLogs(mod.logger, "INFO") as logs:
+            cache.evict_page_cache()
+        self.assertRegex(
+            logs.output[-3],
+            r"has spent .* s in 3 evict_page_cache, .* s in 2 evict_thread, "
+            r"0\.0 s in 0 evict_wait$",
+        )
+        self.assertRegex(
+            logs.output[-2],
+            r"longest calls since the last report: .* s hold_rows, "
+            r"\d+\.\d{3} s evict_thread, 0\.000 s evict_wait; Dirty ",
+        )
+        self.assertRegex(
+            logs.output[-1],
+            r"has unmapped 1 ranges of blocks, 0\.00 GB, for its thread to drop "
+            r"in 3 rounds$",
+        )
+        self.assertNotIn("has spent", logs.output[-1])
+
+    def test_background_eviction_leaves_a_round_to_a_later_write(self):
+        cache = self.background_cache(evict_interval_bytes=2 * MODEL_ROW)
+        started = self.started_threads()
+        release = self.hold_flush([])
+
+        def state():
+            return (
+                cache._round,
+                len(started),
+                cache._written_bytes_since_evict // MODEL_ROW,
+                cache._op_calls["evict_page_cache"],
+                cache._op_calls["evict_thread"],
+                cache._op_calls["evict_wait"],
+            )
+
+        cache.write_rows(torch.tensor([0, 1]), self.rows_of(2, 1))
+        first = cache._evictor
+        self.assertTrue(first.is_alive())
+        self.assertEqual(state(), (2, 1, 0, 1, 0, 0))
+        # Enough for a round, with the thread of the last still running.
+        cache.write_rows(torch.tensor([2, 3, 4]), self.rows_of(3, 2))
+        cache.write_rows(torch.tensor([5]), self.rows_of(1, 3))
+        self.assertIs(cache._evictor, first)
+        self.assertEqual(state(), (2, 1, 4, 1, 0, 0))
+        release.set()
+        first.join()
+        # The round starts at the next write, of whatever size.
+        cache.write_rows(torch.tensor([6]), self.rows_of(1, os.POSIX_FADV_DONTNEED))
+        self.assertIsNot(cache._evictor, first)
+        self.assertEqual(state(), (3, 2, 0, 2, 1, 0))
+        self.assertEqual(cache.buffer[:7, 0, 0].tolist(), [1, 1, 2, 2, 2, 3, 4])
+
+    def test_flush_waits_for_the_eviction_under_way(self):
+        cache = self.background_cache()
+        order = []
+        release = self.hold_flush(order)
+        real = mod._punch_hole_keep_size
+
+        def punch(fd, nbytes):
+            order.append("punched")
+            real(fd, nbytes)
+
+        cache.write_rows(torch.tensor([self.slot_in(2)]), self.rows_of(1, 2))
+        cache.evict_page_cache()
+        self.assertTrue(cache._evictor.is_alive())
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        self.addCleanup(timer.join)
+        with patch.object(mod, "_punch_hole_keep_size", punch):
+            cache.on_flush_cache()
+        self.assertEqual(order, ["flushed", "punched"])
+        self.assertIsNone(cache._evictor)
+        self.assertFalse(cache._block_round.any())
+        self.assertEqual(
+            (cache._op_calls["evict_thread"], cache._op_calls["evict_wait"]), (1, 1)
+        )
+
+    def test_destroy_waits_for_the_eviction_under_way(self):
+        cache = self.background_cache()
+        order = []
+        release = self.hold_flush(order)
+        cache.write_rows(torch.tensor([self.slot_in(2)]), self.rows_of(1, 2))
+        cache.evict_page_cache()
+        timer = threading.Timer(0.05, release.set)
+        timer.start()
+        self.addCleanup(timer.join)
+        with self.assertNoLogs(mod.logger, "WARNING"):
+            cache.destroy()
+        # The flush had the file: it raises on a descriptor that is closed.
+        self.assertEqual(order, ["flushed"])
+        self.assertIsNone(cache._evict_error)
+        self.assertEqual((cache._fd, cache._mm, cache._evictor), (-1, None, None))
+
+    def test_destroy_leaves_the_file_to_an_eviction_that_does_not_end(self):
+        cache = self.background_cache()
+        order = []
+        release = self.hold_flush(order)
+        cache.write_rows(torch.tensor([self.slot_in(2)]), self.rows_of(1, 2))
+        cache.evict_page_cache()
+        evictor, fd, mm, path = cache._evictor, cache._fd, cache._mm, cache._path
+        with (
+            patch.object(mod, "_EVICT_JOIN_SECS", 0.05),
+            self.assertLogs(mod.logger, "WARNING") as logs,
+        ):
+            cache.destroy()
+        self.assertIn("leaves its file open", logs.output[-1])
+        self.assertIsNone(cache.buffer)
+        self.assertFalse(path.exists())
+        self.assertEqual((cache._fd, cache._mm, order), (fd, mm, []))
+        release.set()
+        evictor.join()
+        # The descriptor was the cache's file's to the end.
+        self.assertEqual(order, ["flushed"])
+        self.assertIsNone(cache._evict_error)
+        mm.close()
+        os.close(fd)
+
+    def test_a_failed_flush_of_an_eviction_is_raised_in_the_scheduler(self):
+        cache = self.background_cache(cls=_AllColdHostCache)
+        error = OSError(5, "the flush failed")
+        slots = torch.tensor([self.slot_in(1)])
+        cache.write_rows(slots, self.rows_of(1, 1))
+        with (
+            patch.object(mod.os, "fdatasync", side_effect=error),
+            patch.object(mod.os, "posix_fadvise") as posix_fadvise,
+        ):
+            cache.evict_page_cache()
+            cache._evictor.join()
+        # No page is freed of a file that may not be on disk.
+        posix_fadvise.assert_not_called()
+        for call in (
+            lambda: cache.write_rows(slots, self.rows_of(1, 2)),
+            lambda: cache.read_rows(slots),
+            lambda: cache.hold_rows(slots),
+            cache.evict_page_cache,
+            cache.on_flush_cache,
+            lambda: cache.carry_rows(4),
+        ):
+            with self.assertRaises(OSError) as context:
+                call()
+            self.assertIs(context.exception, error)
+        self.assertEqual(cache.buffer[slots][0, 0, 0], 1)
+        self.assertEqual(self.held_files(), [])
+        self.assertEqual(cache._carries, [])
+        with self.assertLogs(mod.logger, "WARNING") as logs:
+            cache.destroy()
+        self.assertIn(
+            "could not evict: OSError(5, 'the flush failed')", logs.output[-1]
+        )
+        self.assertEqual(cache._fd, -1)
+
+    def test_an_eviction_without_a_thread_runs_in_the_scheduler(self):
+        cache = self.background_cache(cls=_AllColdHostCache)
+        calls = self.record_calls(cache)
+        cache.write_rows(torch.tensor([self.slot_in(2)]), self.rows_of(1, 2))
+        cache._written_bytes_since_evict = 7
+        with patch.object(
+            mod.threading.Thread,
+            "start",
+            side_effect=RuntimeError("can't start new thread"),
+        ):
+            cache.evict_page_cache()
+        # The blocks unmapped for the thread, then the eviction of a cache
+        # without the switch.
+        self.assertEqual(
+            calls,
+            [
+                ("madvise", "bg", True, 0, cache._nbytes),
+                ("fdatasync", "bg", True),
+                ("madvise", "bg", True),
+                ("posix_fadvise", "bg", True, 0, cache._nbytes, os.POSIX_FADV_DONTNEED),
+            ],
+        )
+        self.assertIsNone(cache._evictor)
+        self.assertFalse(cache._block_round.any())
+        self.assertEqual((cache._round, cache._written_bytes_since_evict), (1, 0))
+        self.assertEqual(cache._op_calls["evict_page_cache"], 1)
+        self.assertEqual(cache.buffer[self.slot_in(2), 0, 0], 2)
+
+    def test_a_cache_that_carries_rows_evicts_in_the_scheduler(self):
+        started = self.started_threads()
+        off = self.model_cache("off", **{mod.BACKGROUND_EVICT_ENV: "0"})
+        # HiCache asks with the switch still set.
+        with patch.dict(os.environ, {mod.BACKGROUND_EVICT_ENV: "1"}):
+            cache = self.background_cache(
+                num_slots=MODEL_SLOTS, evict_interval_bytes=off._evict_interval_bytes
+            )
+            release = self.hold_flush([])
+            cache.write_rows(torch.arange(96), self.rows_of(96, 1))
+            evictor = cache._evictor
+            self.assertEqual((started, evictor.is_alive()), ([evictor], True))
+            timer = threading.Timer(0.05, release.set)
+            timer.start()
+            self.addCleanup(timer.join)
+            with self.assertLogs(mod.logger, "INFO") as logs:
+                carried = cache.carry_rows(64)
+        # The round under way is over, and counted, before the cache goes on.
+        self.assertFalse(evictor.is_alive())
+        self.assertIn("carries rows for HiCache", logs.output[0])
+        self.assertIn(mod.BACKGROUND_EVICT_ENV, logs.output[0])
+        (carry,) = cache._carries
+        self.assertIs(carried, carry.buffer)
+        self.assertEqual(
+            (cache._background_evict, carry._background_evict), (False,) * 2
+        )
+        self.assertIsNone(cache._evictor)
+        off.write_rows(torch.arange(96), self.rows_of(96, 1))
+        off.carry_rows(64)
+        for counts in ("_op_secs", "_op_calls", "_op_longest"):
+            self.assertEqual(
+                list(getattr(cache, counts)), list(getattr(off, counts)), counts
+            )
+            self.assertEqual(
+                list(getattr(carry, counts)), list(getattr(off, counts)), counts
+            )
+
+        # From here on the two caches, and their carries, make the same calls.
+        del started[:]
+        calls = self.record_calls(cache, carry, off, *off._carries)
+        for each in (cache, off):
+            each._carries[0].buffer[:8] = 9
+            each.write_rows(torch.arange(100, 196), self.rows_of(96, 2))
+            each.read_rows(torch.arange(8))
+            each.hold_rows(torch.arange(90, 110))
+            each.evict_page_cache()
+            each.on_flush_cache()
+        self.assertEqual(started, [])
+        self.assertTrue(all(call[2] for call in calls))
+        mine = [(c[0], c[1][2:], *c[3:]) for c in calls if c[1].startswith("bg")]
+        theirs = [(c[0], c[1][3:], *c[3:]) for c in calls if c[1].startswith("off")]
+        self.assertEqual(mine, theirs)
+        self.assertEqual(
+            [call[:2] for call in mine[:6]],
+            [
+                ("fdatasync", "_hicache"),
+                ("madvise", "_hicache"),
+                ("posix_fadvise", "_hicache"),
+                ("fdatasync", ""),
+                ("madvise", ""),
+                ("posix_fadvise", ""),
+            ],
+        )
+
+    def background_model_caches(self, tag, **kwargs):
+        """Of the caches of the random operations, with and without file I/O
+        for runs: one with the switch, and one with it that takes every block
+        for cold."""
+        return [
+            self.background_cache(
+                f"{kind}{run_io}{tag}",
+                cls,
+                num_slots=MODEL_SLOTS,
+                env={mod.RUN_IO_ENV: run_io},
+                **kwargs,
+            )
+            for run_io in "01"
+            for kind, cls in (
+                ("rounds", mod.NvmeMmapHostCache),
+                ("cold", _AllColdHostCache),
+            )
+        ]
+
+    def test_random_operations_with_background_eviction(self):
+        for seed in range(4):
+            with self.subTest(seed=seed):
+                off = [
+                    self.model_cache(f"off{run_io}{seed}", **{mod.RUN_IO_ENV: run_io})
+                    for run_io in "01"
+                ]
+                caches = self.background_model_caches(
+                    seed, evict_interval_bytes=off[0]._evict_interval_bytes
+                )
+                self.assertEqual(
+                    [cache._run_io for cache in off + caches],
+                    [False, True, False, False, True, True],
+                )
+                self.assertGreater(self.check_random_operations(off + caches, seed), 10)
+                for cache in caches:
+                    cache._drain_evictor()
+                    self.assertIsNone(cache._evict_error)
+                    self.assertGreater(cache._op_calls["evict_thread"], 5)
+                    if isinstance(cache, _AllColdHostCache):
+                        self.assertGreater(cache._cold_ranges, 5)
+
+    def test_rows_are_the_same_while_an_eviction_runs(self):
+        real = os.fdatasync
+
+        def fdatasync(fd):
+            real(fd)
+            time.sleep(0.001)
+
+        # Every write starts a round, unless the last is still under way, and
+        # a round drops every block: rows are written, held and read, with and
+        # without file I/O for runs, while a thread flushes and frees pages.
+        with patch.object(mod.os, "fdatasync", fdatasync):
+            caches = [
+                cache
+                for cache in self.background_model_caches(
+                    "busy", evict_interval_bytes=MODEL_ROW
+                )
+                if isinstance(cache, _AllColdHostCache)
+            ]
+            self.check_random_operations(caches, seed=7, steps=240)
+            for cache in caches:
+                cache._drain_evictor()
+        for cache in caches:
+            self.assertIsNone(cache._evict_error)
+            self.assertGreater(cache._op_calls["evict_thread"], 20)
+            # Some writes found a thread running.
+            self.assertLess(
+                cache._op_calls["evict_page_cache"], cache._op_calls["write_rows"]
+            )
 
     def test_release_req_snapshots_before_the_release(self):
         engine = self.engine()

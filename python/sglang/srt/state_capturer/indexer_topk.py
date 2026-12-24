@@ -5,6 +5,7 @@ import mmap
 import os
 import shutil
 import tempfile
+import threading
 import time
 import weakref
 from pathlib import Path
@@ -76,6 +77,19 @@ GROUP_DECODE_ENV = "SGLANG_INDEXER_GROUP_DECODE_CONVERSION"
 # counts, on the device, the elements the two conversions differ in: a
 # diagnostic, logged from time to time.
 CHECK_GROUP_DECODE_ENV = "SGLANG_INDEXER_CHECK_GROUP_DECODE_CONVERSION"
+# Set to 1, the scheduler does not wait for the flush of an eviction, which a
+# thread runs, and the eviction drops only the blocks of the file that no row
+# was written to or read from in the last two rounds; a write that fills
+# ``SGLANG_INDEXER_NVME_EVICT_BYTES`` while the thread runs leaves the round to
+# a later write. The rows are the same: dropping a page changes no byte of the
+# file. A cache that carries rows for HiCache, which copies rows to and from
+# the buffer itself, evicts as it does without the switch.
+BACKGROUND_EVICT_ENV = "SGLANG_INDEXER_NVME_BACKGROUND_EVICT"
+# A multiple of the page size.
+_EVICT_BLOCK_BYTES = 2 * 1024 * 1024
+# How long ``destroy`` waits for the thread.
+_EVICT_JOIN_SECS = 30
+_EVICTOR_OPS = ("evict_thread", "evict_wait")
 _LIBC_FALLOCATE = None
 
 
@@ -97,6 +111,22 @@ def group_decode_enabled() -> bool:
 
 def check_group_decode_enabled() -> bool:
     return _env_enabled(CHECK_GROUP_DECODE_ENV)
+
+
+def background_evict_enabled() -> bool:
+    return _env_enabled(BACKGROUND_EVICT_ENV)
+
+
+def _block_ranges(blocks: np.ndarray, nbytes: int) -> list[tuple[int, int]]:
+    """``(offset, length)`` of each run of consecutive blocks of the ascending
+    ``blocks`` of a file of ``nbytes``."""
+    if blocks.size == 0:
+        return []
+    cuts = np.flatnonzero(blocks[1:] - blocks[:-1] != 1) + 1
+    firsts = blocks[np.concatenate(([0], cuts))] * _EVICT_BLOCK_BYTES
+    ends = (blocks[np.concatenate((cuts, [blocks.size])) - 1] + 1) * _EVICT_BLOCK_BYTES
+    ends = np.minimum(ends, nbytes)
+    return list(zip(firsts.tolist(), (ends - firsts).tolist()))
 
 
 def _long_runs(slots: np.ndarray, num_slots: int) -> list[tuple[int, int]]:
@@ -232,6 +262,7 @@ class NvmeMmapHostCache(BaseHostCache):
         dtype: torch.dtype = torch.int32,
         cache_dir: Optional[str] = None,
         evict_interval_bytes: Optional[int] = None,
+        background_evict: Optional[bool] = None,
     ):
         self.num_tokens = num_tokens
         self.num_layers = num_layers
@@ -258,6 +289,14 @@ class NvmeMmapHostCache(BaseHostCache):
         self._run_io = run_io_enabled()
         self.maps_held = map_held_enabled()
         self._map_held_failed = False
+        self._background_evict = (
+            background_evict_enabled() if background_evict is None else background_evict
+        )
+        # The thread of the round under way or just over, the seconds it took,
+        # and what it raised, which stays: the file may not be on disk.
+        self._evictor: Optional[threading.Thread] = None
+        self._evictor_secs = 0.0
+        self._evict_error: Optional[Exception] = None
         self._written_bytes_since_evict = 0
         self._evict_interval_bytes = (
             evict_interval_bytes
@@ -297,6 +336,20 @@ class NvmeMmapHostCache(BaseHostCache):
             self.buffer = torch.empty(
                 (num_tokens, num_layers, topk_size), dtype=dtype, device="cpu"
             )
+            self._background_evict = False
+        if self._background_evict:
+            for op in _EVICTOR_OPS:
+                self._op_secs[op] = 0.0
+                self._op_calls[op] = 0
+                self._op_longest[op] = 0.0
+            # Per block of the file, the last round a row in it was written or
+            # read; 0 for a block with no page known to be in the page cache.
+            self._block_round = np.zeros(
+                -(-self._nbytes // _EVICT_BLOCK_BYTES), dtype=np.int32
+            )
+            self._round = 1
+            self._cold_ranges = 0
+            self._cold_bytes = 0
 
         self_ref = weakref.ref(self)
         atexit.register(lambda: (obj := self_ref()) is not None and obj.destroy())
@@ -322,6 +375,14 @@ class NvmeMmapHostCache(BaseHostCache):
                 "NvmeMmapHostCache[%s] returns the rows a commit held from a "
                 "mapping of their file",
                 self.name,
+            )
+        if self._background_evict:
+            logger.info(
+                "NvmeMmapHostCache[%s] flushes in a thread, on Linux %s, and "
+                "drops the blocks of %d bytes untouched for two rounds",
+                self.name,
+                os.uname().release,
+                _EVICT_BLOCK_BYTES,
             )
 
     def _count_op(self, op: str, started: float) -> None:
@@ -358,12 +419,36 @@ class NvmeMmapHostCache(BaseHostCache):
                 mapped,
             )
             self._op_longest = dict.fromkeys(self._op_longest, 0.0)
+            if self._background_evict:
+                logger.info(
+                    "NvmeMmapHostCache[%s] has unmapped %d ranges of blocks, "
+                    "%.2f GB, for its thread to drop in %d rounds",
+                    self.name,
+                    self._cold_ranges,
+                    self._cold_bytes / _GB,
+                    self._round - 1,
+                )
 
     # HiCache's host pool holds more slots than the device pool, and this cache
     # is on disk because a row per device slot does not fit host memory.
     carry_in_host_memory = False
 
     def carry_rows(self, num_rows: int) -> torch.Tensor:
+        if self._background_evict:
+            # HiCache copies rows to and from the buffers itself: the rounds
+            # would not see their blocks, which would stay in the page cache.
+            self._drain_evictor()
+            self._raise_evict_error()
+            self._background_evict = False
+            for counts in (self._op_secs, self._op_calls, self._op_longest):
+                for op in _EVICTOR_OPS:
+                    del counts[op]
+            logger.info(
+                "NvmeMmapHostCache[%s] carries rows for HiCache, and evicts in "
+                "the scheduler as without %s",
+                self.name,
+                BACKGROUND_EVICT_ENV,
+            )
         carry = NvmeMmapHostCache(
             num_rows,
             self.num_layers,
@@ -372,6 +457,9 @@ class NvmeMmapHostCache(BaseHostCache):
             dtype=self.buffer.dtype,
             cache_dir=str(self._path.parent),
             evict_interval_bytes=self._evict_interval_bytes,
+            # Its rows come and go past ``write_rows`` as well, and it evicts
+            # and flushes when this cache does.
+            background_evict=False,
         )
         self._carries.append(carry)
         return carry.buffer
@@ -380,9 +468,13 @@ class NvmeMmapHostCache(BaseHostCache):
     def write_rows(self, out_cache_loc: torch.Tensor, topk: torch.Tensor) -> None:
         if self.buffer is None or out_cache_loc.numel() == 0:
             return
+        if self._background_evict:
+            self._raise_evict_error()
         started = time.monotonic()
         if not self._write_runs(out_cache_loc, topk):
             self.buffer[out_cache_loc] = topk
+        if self._background_evict:
+            self._touch(out_cache_loc)
         self._count_op("write_rows", started)
         self._written_bytes_since_evict += topk.numel() * topk.element_size()
         if (
@@ -458,8 +550,12 @@ class NvmeMmapHostCache(BaseHostCache):
 
     def read_rows(self, cache_pool_idx: torch.Tensor) -> torch.Tensor:
         assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
+        if self._background_evict:
+            self._raise_evict_error()
         started = time.monotonic()
         out = self.buffer.index_select(0, cache_pool_idx)
+        if self._background_evict:
+            self._touch(cache_pool_idx)
         self._count_op("read_rows", started)
         return out
 
@@ -471,6 +567,8 @@ class NvmeMmapHostCache(BaseHostCache):
         and a mapping shows a later write to its file and faults past a
         truncation of it."""
         assert self.buffer is not None, "NvmeMmapHostCache has been destroyed"
+        if self._background_evict:
+            self._raise_evict_error()
         if self._held_dir is None:
             self._held_dir = tempfile.mkdtemp(
                 prefix=f"{self._path.stem}_held_", dir=self._path.parent
@@ -480,6 +578,8 @@ class NvmeMmapHostCache(BaseHostCache):
         started = time.monotonic()
         with open(path, "wb") as f:
             self._hold_runs(f, cache_pool_idx)
+        if self._background_evict:
+            self._touch(cache_pool_idx)
         # The copy runs in the scheduler, once per retracted request and, with
         # routed-experts forcing, once per finished request of a session.
         now = time.monotonic()
@@ -542,7 +642,110 @@ class NvmeMmapHostCache(BaseHostCache):
             return None
         return rows.view(-1, self.num_layers, self.topk_size)[offset:]
 
+    def _touch(self, slots: torch.Tensor) -> None:
+        """Note the blocks of the rows of ``slots``, just written or read, as in
+        the page cache this round; every block, if ``slots`` is a mask."""
+        if not _lists_slots(slots):
+            self._block_round[:] = self._round
+            return
+        row_bytes = self._nbytes // self.num_tokens
+        first = slots.numpy().astype(np.int64)
+        # A negative slot counts from the end, as the buffer takes it.
+        first = np.where(first < 0, first + self.num_tokens, first) * row_bytes
+        # The block of a row's first byte, of each block further, and of its
+        # last byte: a row shorter than a block is in one block or two.
+        for offset in (*range(0, row_bytes, _EVICT_BLOCK_BYTES), row_bytes - 1):
+            self._block_round[(first + offset) // _EVICT_BLOCK_BYTES] = self._round
+
+    def _cold_blocks(self) -> np.ndarray:
+        """The blocks last touched two rounds ago or earlier, ascending."""
+        return np.flatnonzero(
+            (self._block_round > 0) & (self._block_round <= self._round - 2)
+        )
+
+    def _raise_evict_error(self) -> None:
+        if self._evict_error is not None:
+            raise self._evict_error
+
+    def _drain_evictor(self, timeout: Optional[float] = None) -> bool:
+        """Wait for the thread of the round under way, if there is one, and
+        count it; False if it still runs after ``timeout`` seconds."""
+        if self._evictor is None:
+            return True
+        if self._evictor.is_alive():
+            started = time.monotonic()
+            self._evictor.join(timeout)
+            self._count_op("evict_wait", started)
+            if self._evictor.is_alive():
+                return False
+        self._evictor = None
+        self._op_secs["evict_thread"] += self._evictor_secs
+        self._op_calls["evict_thread"] += 1
+        self._op_longest["evict_thread"] = max(
+            self._op_longest["evict_thread"], self._evictor_secs
+        )
+        return True
+
+    def _evict_in_background(self) -> bool:
+        """Start a round: unmap the cold blocks, and leave it to a thread to
+        flush the file and free their pages. With the thread of the last round
+        still running, do nothing, and leave the bytes written to start the
+        round at a later write. False if no thread starts."""
+        if self._evictor is not None and self._evictor.is_alive():
+            return True
+        started = time.monotonic()
+        self._drain_evictor()
+        self._raise_evict_error()
+        cold = self._cold_blocks()
+        ranges = _block_ranges(cold, self._nbytes)
+        # Here and not in the thread, and before it frees the pages: no other
+        # thread then writes through the mapping while its pages are unmapped,
+        # as when the scheduler evicts.
+        for offset, length in ranges:
+            self._mm.madvise(mmap.MADV_DONTNEED, offset, length)
+        evictor = threading.Thread(
+            target=self._flush_and_drop,
+            args=(self._fd, ranges),
+            name=f"{self.name}-evictor",
+            daemon=True,
+        )
+        try:
+            evictor.start()
+        except RuntimeError:
+            # The scheduler evicts as without the switch: every page goes.
+            self._block_round[:] = 0
+            return False
+        self._evictor = evictor
+        self._written_bytes_since_evict = 0
+        self._block_round[cold] = 0
+        self._round += 1
+        self._cold_ranges += len(ranges)
+        self._cold_bytes += sum(length for _, length in ranges)
+        self._count_op("evict_page_cache", started)
+        return True
+
+    def _flush_and_drop(self, fd: int, ranges: list[tuple[int, int]]) -> None:
+        """The thread of a round: flush the file, then free the pages of
+        ``ranges`` that are clean and unmapped. A row the scheduler has written
+        to or read from a range since is dirty or mapped, or on disk; nothing
+        is freed once the flush fails."""
+        started = time.monotonic()
+        try:
+            os.fdatasync(fd)
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                for offset, length in ranges:
+                    os.posix_fadvise(fd, offset, length, os.POSIX_FADV_DONTNEED)
+        except Exception as error:
+            self._evict_error = error
+        self._evictor_secs = time.monotonic() - started
+
     def evict_page_cache(self) -> None:
+        if (
+            self._background_evict
+            and self._mm is not None
+            and self._evict_in_background()
+        ):
+            return
         self._written_bytes_since_evict = 0
         # HiCache copies rows to and from them only as this cache takes rows.
         for carry in self._carries:
@@ -557,6 +760,11 @@ class NvmeMmapHostCache(BaseHostCache):
         self._count_op("evict_page_cache", started)
 
     def on_flush_cache(self) -> None:
+        if self._background_evict:
+            # No round is under way past a flush, which drops every page.
+            self._drain_evictor()
+            self._raise_evict_error()
+            self._block_round[:] = 0
         self._written_bytes_since_evict = 0
         # A flush drops the host KV their rows went with.
         for carry in self._carries:
@@ -573,6 +781,13 @@ class NvmeMmapHostCache(BaseHostCache):
             return
         self._destroyed = True
         self.buffer = None
+        evicting = self._background_evict and not self._drain_evictor(_EVICT_JOIN_SECS)
+        if self._background_evict and self._evict_error is not None:
+            logger.warning(
+                "NvmeMmapHostCache[%s] could not evict: %r",
+                self.name,
+                self._evict_error,
+            )
         for carry in self._carries:
             carry.destroy()
         if self._held_dir is not None:
@@ -581,6 +796,16 @@ class NvmeMmapHostCache(BaseHostCache):
             self._path.unlink(missing_ok=True)
         except OSError:
             pass
+        if evicting:
+            # The thread keeps the descriptor: closed, the number could be
+            # another file's by the time the thread frees pages of it.
+            logger.warning(
+                "NvmeMmapHostCache[%s] leaves its file open: the eviction "
+                "under way has taken more than %d s",
+                self.name,
+                _EVICT_JOIN_SECS,
+            )
+            return
         if self._fd >= 0 and self._nbytes > 0:
             _punch_hole_keep_size(self._fd, self._nbytes)
         if self._mm is not None:
