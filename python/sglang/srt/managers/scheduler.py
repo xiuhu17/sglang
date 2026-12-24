@@ -3516,6 +3516,7 @@ class Scheduler(
         elif (
             session_id in self.session_controller
             and not self.session_controller.get(session_id).close_on_finish
+            and recv_req.input_ids is not None
         ):
             # Session exists and is not closing: create request from session
             session = self.session_controller.get(session_id)
@@ -3540,18 +3541,26 @@ class Scheduler(
                 return
 
         else:
-            # Session not found, or session is closing
-            if session_id in self.session_controller:
+            # Session not found, session is closing, or the request has no ids
+            if session_id not in self.session_controller:
+                error_msg = f"Invalid request: session id {session_id} does not exist"
+            elif self.session_controller.get(session_id).close_on_finish:
                 error_msg = (
                     f"Invalid request: close was requested for session {session_id}"
                 )
             else:
-                error_msg = f"Invalid request: session id {session_id} does not exist"
+                # Only input_embeds leave a request without ids, and a session
+                # builds its turn from ids.
+                error_msg = (
+                    "Invalid request: a session request needs input_ids; "
+                    "input_embeds are not supported in a session"
+                )
             req = self._create_generation_req(
                 recv_req,
                 recv_req.rid,
                 recv_req.input_text,
-                recv_req.input_ids,
+                # The answer goes out behind a header of the prompt ids.
+                array("q") if recv_req.input_ids is None else recv_req.input_ids,
                 recv_req.sampling_params,
                 vocab_size=self.model_config.vocab_size,
                 http_worker_ipc=recv_req.http_worker_ipc,

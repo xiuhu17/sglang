@@ -22,6 +22,7 @@ maybe_stub_sgl_kernel()
 
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers import mm_schedule, mm_utils
+from sglang.srt.managers.incremental_detokenize import build_detokenize_header
 from sglang.srt.managers.io_struct import SessionParams, TokenizedGenerateReqInput
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
@@ -369,18 +370,64 @@ class TestPadIdAdmission(CustomTestCase):
                 self.assertFalse(session._inflight)
                 scheduler._add_request_to_queue.assert_not_called()
 
-    def test_session_turn_without_ids_is_left_to_its_session(self):
-        scheduler = _scheduler()
-        session = _open_session(scheduler, streaming=False)
-        session.create_req = MagicMock(side_effect=_Admitted)
-        turn = _recv_req(
-            None,
-            input_embeds=[[0.0] * HIDDEN] * 2,
-            session_params=SessionParams(id="s"),
-        )
-        with self.assertRaises(_Admitted):
-            scheduler.handle_generate_request(turn)
-        self.assertEqual(scheduler.created, [])
+    def test_session_turn_without_ids_is_a_bad_request(self):
+        """Only input_embeds leave a turn without ids; a session builds on ids."""
+        for streaming in (False, True):
+            for history in (False, True):
+                with self.subTest(streaming=streaming, history=history):
+                    scheduler = _scheduler()
+                    scheduler.init_req_max_new_tokens = MagicMock()
+                    session = _open_session(scheduler, streaming=streaming)
+                    if history:
+                        first = Req(
+                            "first",
+                            "",
+                            array("q", [2, 3]),
+                            SamplingParams(max_new_tokens=8),
+                            vocab_size=VOCAB,
+                        )
+                        first.output_ids = array("q", [9])
+                        first.finished_reason = FINISH_LENGTH(1)
+                        session.turns["first"] = first
+                    turns = dict(session.turns)
+                    req = _handle(
+                        scheduler,
+                        _recv_req(
+                            None,
+                            input_embeds=[[0.0] * HIDDEN] * 2,
+                            session_params=SessionParams(
+                                id="s",
+                                rid="first" if history and not streaming else None,
+                            ),
+                        ),
+                    )
+                    self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
+                    self.assertIn("input_ids", req.to_finish.message)
+                    self.assertIsNone(req.session)
+                    self.assertEqual(session.turns, turns)
+                    self.assertFalse(session._inflight)
+                    scheduler._add_request_to_queue.assert_called_once_with(req)
+                    # Its answer goes out behind a header of its prompt ids.
+                    self.assertFalse(build_detokenize_header(req).prompt_tail_ids)
+
+    def test_turn_without_ids_keeps_the_error_of_its_session(self):
+        for closing, error in ((None, "does not exist"), (True, "close was requested")):
+            with self.subTest(error):
+                scheduler = _scheduler()
+                scheduler.init_req_max_new_tokens = MagicMock()
+                if closing:
+                    _open_session(scheduler, streaming=False).close_on_finish = True
+                req = _handle(
+                    scheduler,
+                    _recv_req(
+                        None,
+                        input_embeds=[[0.0] * HIDDEN] * 2,
+                        session_params=SessionParams(id="s"),
+                    ),
+                )
+                self.assertEqual(req.to_finish.status_code, HTTPStatus.BAD_REQUEST)
+                self.assertIn(error, req.to_finish.message)
+                self.assertFalse(build_detokenize_header(req).prompt_tail_ids)
 
 
 if __name__ == "__main__":
