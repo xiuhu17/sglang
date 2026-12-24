@@ -765,8 +765,13 @@ def test_host_tier_shares_like_the_device_tree():
         assert scheduler._mm_shared_cache_page_size() == 256
 
 
-def test_host_tier_that_only_buffers_keeps_every_image_request_apart():
-    scheduler = _scheduler(**_HOST_TIER)
+@pytest.mark.parametrize(
+    "spec_algorithm",
+    [SpeculativeAlgorithm.NONE, SpeculativeAlgorithm.DSPARK],
+    ids=lambda algorithm: algorithm.name,
+)
+def test_host_tier_that_only_buffers_keeps_every_image_request_apart(spec_algorithm):
+    scheduler = _scheduler(spec_algorithm=spec_algorithm, **_HOST_TIER)
     with get_context().override_server_args(hicache_host_memory_mode="buffer_only"):
         assert scheduler._mm_shared_cache_page_size() is None
 
