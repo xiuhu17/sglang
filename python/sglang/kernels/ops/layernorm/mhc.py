@@ -11,6 +11,7 @@ import triton.language as tl
 
 from sglang.kernels.arch import current_arch
 from sglang.kernels.jit.utils import is_arch_support_pdl
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     use_symmetric_memory,
 )
@@ -2314,6 +2315,33 @@ def _block_m_for(m: int) -> int:
     return _HC_MIX_BLOCK_M
 
 
+# Measured on B200: from 64 rows up the projection is 1.1-1.4x faster with 2
+# warps and 16-row tiles (also at 8192 rows) than with 4 warps, bit for bit.
+_HC_MIX_TWO_WARPS_MIN_M = 64
+
+
+@functools.lru_cache(maxsize=None)
+def _hc_mix_two_warps_device(device: torch.device) -> bool:
+    # Query the input device lazily to avoid initializing CUDA before fork.
+    return (
+        device.type == "cuda"
+        and not _is_hip
+        and torch.cuda.get_device_capability(device) == (10, 0)
+    )
+
+
+def _launch_shape_for(m: int, device: torch.device) -> tuple[int, int]:
+    """Row tile and warp count. Both preserve each row's arithmetic and may depend on M."""
+    if (
+        m >= _HC_MIX_TWO_WARPS_MIN_M
+        # Batch-invariant mode launches every M with the same warp count.
+        and not is_batch_invariant_mode_enabled()
+        and _hc_mix_two_warps_device(device)
+    ):
+        return _HC_MIX_BLOCK_M_MID, 2
+    return _block_m_for(m), _HC_MIX_NUM_WARPS
+
+
 @functools.lru_cache(maxsize=None)
 def _hc_mix_stats_sinkhorn_block_k(device: torch.device) -> int:
     # Query the input device lazily to avoid initializing CUDA before fork.
@@ -2493,7 +2521,7 @@ def hc_mix_stats_sinkhorn(
     mix_pad = max(16, triton.next_power_of_2(mix))
     part_mix = torch.empty((num_slices, m, mix), dtype=torch.float32, device=dev)
     part_sq = torch.empty((num_slices, m), dtype=torch.float32, device=dev)
-    block_m = _block_m_for(m)
+    block_m, num_warps = _launch_shape_for(m, dev)
     if block_k == 32:
         # SM120's 8-row tile changes rounding relative to 16/32-row batches.
         block_m = max(16, block_m)
@@ -2512,7 +2540,7 @@ def hc_mix_stats_sinkhorn(
         BLOCK_M=block_m,
         BLOCK_K=block_k,
         DOT_PRECISION=_HC_MIX_DOT_PRECISION,
-        num_warps=_HC_MIX_NUM_WARPS,
+        num_warps=num_warps,
         num_stages=_HC_MIX_NUM_STAGES,
     )
     if _is_hip:
