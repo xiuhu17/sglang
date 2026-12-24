@@ -554,6 +554,18 @@ class TestGraphForcedRoutes(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "6 rows but 7 forcing rows"):
             self.graph.load(batch, num_tokens=6)
 
+    def test_load_that_raises_leaves_no_forced_row(self):
+        """A load that fails after it copied its mask: the next replay still
+        forces only its own rows."""
+        req = self._held_request(6)
+        batch = self.engine.forcing.build_batch(
+            reqs=[req], prefix_lens=[0], extend_lens=[7]
+        )
+        broken = msgspec.structs.replace(batch, routes=batch.routes[:3])
+        with self.assertRaises(RuntimeError):
+            self.graph.load(broken, num_tokens=7)
+        self._assert_replays_as_eager(None, 0, 5)
+
     def test_capture_requires_every_gate(self):
         """A capture whose forward did not force every MoE layer raises; a replay,
         whose captured gates do not run again, does not."""

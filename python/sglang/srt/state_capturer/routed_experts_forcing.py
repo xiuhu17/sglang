@@ -459,6 +459,8 @@ class GraphForcedRoutes:
             rows = batch.mask.shape[0]
             if rows != num_tokens:
                 raise ValueError(f"{num_tokens} rows but {rows} forcing rows")
+            # A copy that raises leaves rows the next load must still mask off.
+            self._loaded_rows = max(self._loaded_rows, rows)
             self._mask[:rows].copy_(batch.mask, non_blocking=True)
             self._routes[:rows].copy_(
                 batch.routes.to(self._routes.device, non_blocking=True)
