@@ -306,6 +306,19 @@ def _prefill_cuda_graph_allows_context_parallel(
     )
 
 
+def _prefill_cuda_graph_allows_forced_routes(
+    prefill_runner, forward_batch: ForwardBatch
+) -> bool:
+    """A prefill graph replays the gates' own top-k unless it was captured with
+    forcing, and its index layers' own: other forced extends run eagerly."""
+    if forward_batch.forced_routes is None:
+        return True
+    graph_forced_routes = getattr(prefill_runner, "forced_routes", None)
+    return graph_forced_routes is not None and graph_forced_routes.covers(
+        forward_batch.forced_routes
+    )
+
+
 @dataclass
 class ModelRunnerOutput:
     logits_output: Union[LogitsProcessorOutput, PPProxyTensors]
@@ -2177,15 +2190,9 @@ class ModelRunner:
                 ForwardContext(attn_backend=self.attn_backend),
                 forward_batch=forward_batch,
             )
-        forcing_ctx = (
-            contextlib.nullcontext()
-            if forward_batch.forced_routes is None
-            else forcing_forward(forward_batch.forced_routes, device=self.device)
-        )
         with (
             get_model().override(shared_experts=self.model.shared_experts_config),
             ctx_mgr,
-            forcing_ctx,
         ):
             mode_check = (
                 forward_batch.forward_mode.is_cpu_graph
@@ -2249,8 +2256,9 @@ class ModelRunner:
                 and self.prefill_cuda_graph_runner is not None
                 and self.prefill_cuda_graph_runner.can_run_graph(forward_batch)
                 and forward_batch.token_indices_to_pool is None
-                # A prefill graph replays the gates' own top-k: forced extends run eagerly.
-                and forward_batch.forced_routes is None
+                and _prefill_cuda_graph_allows_forced_routes(
+                    self.prefill_cuda_graph_runner, forward_batch
+                )
                 and _prefill_cuda_graph_allows_context_parallel(
                     self.prefill_cuda_graph_runner, forward_batch
                 )
@@ -2273,9 +2281,16 @@ class ModelRunner:
                 graph_num_tokens = self.prefill_cuda_graph_runner.last_replay_num_tokens
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.
-                ret = self.eager_runner.execute(
-                    forward_batch, pp_proxy_tensors=pp_proxy_tensors
-                )
+                with (
+                    contextlib.nullcontext()
+                    if forward_batch.forced_routes is None
+                    else forcing_forward(
+                        forward_batch.forced_routes, device=self.device
+                    )
+                ):
+                    ret = self.eager_runner.execute(
+                        forward_batch, pp_proxy_tensors=pp_proxy_tensors
+                    )
 
             if (
                 forward_batch.global_num_tokens_cpu is not None

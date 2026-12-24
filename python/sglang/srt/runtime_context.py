@@ -727,7 +727,8 @@ class ForwardFlags:
         # Physical token rows in TP rank order for the current Ascend MoE call.
         "ascend_allgather_row_sizes": None,
         # This extend's held routes on the device (routed-experts forcing), read
-        # by select_experts; None in every graph-captured forward.
+        # by select_experts; in a graph-captured forward None, or the static rows
+        # of a prefill graph captured with forcing.
         "routed_experts_forced": None,
     }
 

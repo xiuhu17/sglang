@@ -4174,8 +4174,8 @@ class DeepseekV4AttnBackend(
     def _force_low_ratio_prefill_topk(self, layer, inputs: PrefillInputs) -> bool:
         """Routed-experts forcing: the forced rows attend the top-k first computed
         for them, and the layer selects only for the other rows. Before capture,
-        which records it; forced extends run eagerly, so only this path selects
-        for them. False if the forward forces no row of the layer."""
+        which records it; extends that force them run eagerly, so only this path
+        selects for them. False if the forward forces no row of the layer."""
         if (forced := get_forward().routed_experts_forced) is None:
             return False
         slot = self._indexer_capturer_slots.get(layer.layer_id)
