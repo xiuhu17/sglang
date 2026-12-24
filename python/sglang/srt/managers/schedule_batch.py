@@ -131,7 +131,10 @@ from sglang.srt.mem_cache.common import (
     match_kv_cache,
 )
 from sglang.srt.mem_cache.kv.advance import TrackingAdvance
-from sglang.srt.mem_cache.kv.alloc.demand import windows_retire_by_forward
+from sglang.srt.mem_cache.kv.alloc.demand import (
+    retained_window_tokens,
+    windows_retire_by_forward,
+)
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
 from sglang.srt.model_executor.encoder_swa_replay import resets_swa_window
@@ -334,6 +337,10 @@ class ReqKvInfo:
 
     def get_evicted_seqlen(self, sub_pool: str) -> int:
         return self.window_evicted_seqlens.get(sub_pool, 0)
+
+    def has_evicted_seqlen(self, sub_pool: str) -> bool:
+        """Whether ``sub_pool``'s cursor has been recorded yet."""
+        return sub_pool in self.window_evicted_seqlens
 
     def set_evicted_seqlen(self, sub_pool: str, length: int) -> None:
         self.window_evicted_seqlens[sub_pool] = length
@@ -3602,11 +3609,21 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         Aiter MegaMoE DSV4 keeps the older forward-interval cadence instead:
         per-request token gating synchronizes SWA pressure across DP ranks and
         triggers a retraction / re-prefill storm at high concurrency.
+
+        A retirement frees whole pages behind what the cache retains, which a
+        page larger than the window makes later than the interval. A window is
+        therefore due only once its retirement would also move its cursor;
+        until then the retirement would run on every step and free nothing.
         """
         if windows_retire_by_forward():
             due_this_forward = (self.forward_iter or 0) % eviction_interval == 0
             return (lambda req: due_this_forward), 1
         windows = self.tree_cache.window_lengths()
+        from sglang.srt.layers.cp.base import is_cp_sharded_padded
+
+        if not is_cp_sharded_padded():
+            return self._window_retirement_due(windows, eviction_interval)
+        # Rank-local KV retires by logical groups: the interval alone.
         return (
             lambda req: any(
                 req.seqlen - 1 - window
@@ -3614,6 +3631,43 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 for sub_pool, window in windows
             )
         ), eviction_interval
+
+    def _window_retirement_due(self, windows, eviction_interval: int):
+        """The default trigger: the interval has passed and `retire_window`
+        would move the window's cursor."""
+        # What `retire_window_rows` rounds to and keeps behind the frontier.
+        page_size = self.tree_cache.token_to_kv_pool_allocator.page_size
+        shares_prefixes = self.tree_cache.supports_prefix_sharing()
+        retained = tuple(
+            (
+                sub_pool,
+                window,
+                retained_window_tokens(
+                    window, page_size, supports_prefix_sharing=shares_prefixes
+                ),
+            )
+            for sub_pool, window in windows
+        )
+
+        def due(req):
+            kv = req.kv
+            frontier = req.seqlen - 1
+            for sub_pool, window, kept in retained:
+                cursor = kv.get_evicted_seqlen(sub_pool)
+                if frontier - window < cursor + eviction_interval:
+                    continue
+                # The retirement records the cursor, raises it past the rows
+                # the request may not free, or frees up to a page boundary;
+                # a prefix floor can only make it free less.
+                if (
+                    not kv.has_evicted_seqlen(sub_pool)
+                    or kv.window_dead_lo(page_size) > cursor
+                    or (frontier - kept) // page_size * page_size > cursor
+                ):
+                    return True
+            return False
+
+        return due, eviction_interval
 
     def maybe_evict_swa(self):
         if self.tree_cache.supports_swa():
