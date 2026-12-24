@@ -93,6 +93,12 @@ from sglang.srt.dllm.mixin.req import ReqDllmMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
+from sglang.srt.managers.mm_page_identity import (
+    MM_LEGACY_NAMESPACE,
+    MM_PAGE_NAMESPACE,
+    cross_page_image_spans,
+    has_mm_pad_ids,
+)
 from sglang.srt.managers.req_types import (
     FINISH_ABORT,
     FINISH_LENGTH,
@@ -1017,22 +1023,75 @@ class Req(ReqDllmMixin):
             self.multimodal_inputs.merge(image_inputs)
         self.bind_multimodal_cache_namespace()
 
-    def bind_multimodal_cache_namespace(self) -> None:
+    def bind_multimodal_cache_namespace(
+        self, cache_page_size: Optional[int] = None
+    ) -> None:
         """Protect KV lookup with full identities, not partial pad-token matches.
 
         A media span can contain only one token, so even wide pad sentinels
         cannot carry its entire digest. Scope both the radix tree and storage
         to the ordered media identities. This deliberately gives up text-prefix
         sharing across different media while preserving same-media reuse.
+
+        Given the radix page size, a request whose padded tokens identify its
+        images shares the pages before them with other requests instead; see
+        _bind_page_cache_namespace.
         """
+        if cache_page_size is not None and self._bind_page_cache_namespace(
+            cache_page_size
+        ):
+            return
         if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
             identities = tuple(
                 item.cache_key for item in self.multimodal_inputs.mm_items
             )
             self.cache_salt = (
-                "sglang-mm-v1:"
+                MM_LEGACY_NAMESPACE
                 + structured_digest((self._user_cache_salt, identities)).hex()
             )
+
+    def _bind_page_cache_namespace(self, page_size: int) -> bool:
+        """Keep the user's namespace when whole radix pages identify the media.
+
+        False leaves the request to a namespace of its own. The salt is a
+        function of the final padded tokens and the request alone, so every
+        rank derives the same one and binding again changes nothing.
+        """
+        salt = self._user_cache_salt
+        if salt is not None and salt.startswith(
+            (MM_LEGACY_NAMESPACE, MM_PAGE_NAMESPACE)
+        ):
+            # a user's salt must not name a namespace built here
+            salt = MM_PAGE_NAMESPACE + "user:" + salt
+        mm_inputs = self.multimodal_inputs
+        if mm_inputs is None or not mm_inputs.mm_items:
+            if has_mm_pad_ids(self.origin_input_ids):
+                # text spelling pad sentinels must not meet an image's pages
+                salt = MM_PAGE_NAMESPACE + "raw:" + (salt or "")
+            self.cache_salt = salt
+            return True
+        if (
+            not mm_inputs.has_causal_image_positions
+            or self.session is not None
+            or self.session_id is not None
+            or self.input_embeds is not None
+            or self.positional_embed_overrides is not None
+        ):
+            return False
+        crossing = cross_page_image_spans(
+            self.origin_input_ids, mm_inputs.mm_items, page_size
+        )
+        if crossing is None:
+            return False
+        if crossing:
+            # no single page holds these images' identities; the salt does
+            salt = (
+                MM_PAGE_NAMESPACE
+                + "bound:"
+                + structured_digest((salt, tuple(crossing))).hex()
+            )
+        self.cache_salt = salt
+        return True
 
     def _extend_session_image_inputs(self, image_inputs):
         """Append media while preserving the saved session and its position history."""

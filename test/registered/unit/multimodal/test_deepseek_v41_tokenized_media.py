@@ -198,6 +198,8 @@ class TestDeepseekV41TokenSpace(CustomTestCase):
         )
 
         self.assert_same_media(served_output, legacy_output)
+        # Both let the radix cache share the pages before an image.
+        self.assertTrue(legacy_output.has_causal_image_positions)
         # A trainer gets model inputs only, and each image's legacy span, half-open.
         self.assertNotIn("num_image_tokens", trainer_output)
         self.assertEqual(
