@@ -4005,7 +4005,8 @@ class Scheduler(
         token by token within one namespace, on a causal model. Only the plain
         radix tree, alone or over a host tier, is known to; everywhere else,
         None keeps each image request in a namespace of its own. Depends on
-        launch config alone, so every rank agrees.
+        launch config and on whether a storage tier is attached, which changes
+        only on an idle scheduler; ranks agree if they attach it together.
         """
         from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
@@ -4031,7 +4032,10 @@ class Scheduler(
             or not (self.spec_algorithm.is_none() or self.spec_algorithm.is_dspark())
             or self.disaggregation_mode != DisaggregationMode.NULL
             # a host that only buffers pages on their way to storage
-            or get_memory().hicache_host_memory_mode != "cache"
+            or (
+                self.enable_hierarchical_cache
+                and get_memory().hicache_host_memory_mode != "cache"
+            )
             or get_disagg().language_only
             or get_disagg().encoder_only
             or get_parallel().attn_cp_size > 1
