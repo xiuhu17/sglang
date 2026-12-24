@@ -18,8 +18,14 @@ copy from the finalized buffer. The stashed node stays on the device meanwhile.
 
 The same schedules free a slot (a finished request's stop-token slot, an aborted
 chunk) while the forward that writes it is still in flight. A ``load`` into such a
-slot would be overwritten when that forward's capture is finalized, so rows loaded
-while captures are in flight are written again once those captures have landed.
+slot would be overwritten when that forward's capture is finalized, so a load made
+while captures are in flight stamps its device slots, and a capture leaves alone
+the slots stamped since it was created (``loaded_since``).
+
+A load into a slot that a deferred backup still waits for is the exception: the
+backup needs the row the capture in flight writes there. That load keeps a copy of
+its rows instead and writes them again once those captures have landed, after the
+backup has copied the slot.
 
 All calls run on the scheduler thread, which also finalizes capture outputs.
 """
@@ -41,8 +47,8 @@ logger = logging.getLogger(__name__)
 
 _output_ids = itertools.count(1)
 _deferral_ids = itertools.count(1)
-# Capture outputs created but not yet finalized.
-_outstanding: set[int] = set()
+# Capture outputs created but not yet finalized -> ``_loads`` at their creation.
+_outstanding: dict[int, int] = {}
 # deferral id -> output ids it still waits for.
 _waiting: dict[int, set[int]] = {}
 # output id -> deferrals waiting for it, so a release touches only those.
@@ -55,6 +61,15 @@ _deferred: dict[int, list] = {}
 _reloads: dict[int, list] = {}
 # The deferral that backups inside ``deferring_inflight`` join: (id, device slots).
 _active: Optional[tuple[int, torch.Tensor]] = None
+# Loads that stamped their device slots. Never reset, so that a stamp is never
+# newer than a capture created after it.
+_loads = 0
+# device slot -> ``_loads`` when a load last stamped it; allocated at the first one.
+_loaded_at: Optional[torch.Tensor] = None
+# For the logs: loads that kept a copy, captures that skipped slots, slots skipped.
+_kept_loads = 0
+_skipping_outputs = 0
+_skipped_slots = 0
 
 
 def _capturers() -> list[BaseTopkCapturer]:
@@ -258,13 +273,88 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
     for capturer, carry, device, host in plans:
         _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
     if plans and _outstanding:
-        # The host rows can be reused before the captures land, so keep a copy.
-        deferral_id = next(_deferral_ids)
-        _reloads[deferral_id] = [
-            (capturer, device, carry.store[host])
-            for capturer, carry, device, host in plans
-        ]
-        _wait_for_outstanding(deferral_id)
+        _protect_loaded(plans)
+
+
+def _protect_loaded(plans: list) -> None:
+    """Keep the rows a load just wrote from the captures still in flight."""
+    global _loads, _kept_loads
+    # Every capturer is indexed by the same device slots.
+    device = plans[0][2]
+    stamps = _stamps(max(plan[0].host_cache.buffer.shape[0] for plan in plans))
+    stamps[device] = _loads + 1
+    if not _reloads and not _awaits_deferred_backup(stamps, _loads + 1):
+        _loads += 1
+        return
+    # A deferred backup waits for the row a capture in flight writes to one of
+    # these slots, or an earlier load is still to be written again. Let the
+    # captures write the slots, and write the loaded rows again after them, in
+    # load order. The host rows can be reused before then, so keep a copy.
+    stamps[device] = 0
+    deferral_id = next(_deferral_ids)
+    _reloads[deferral_id] = [
+        (capturer, device, carry.store[host]) for capturer, carry, device, host in plans
+    ]
+    _wait_for_outstanding(deferral_id)
+    _kept_loads += 1
+    if _kept_loads & (_kept_loads - 1) == 0:
+        logger.info(
+            "HiCache carry: a load-back kept a copy of its rows to write again "
+            "after the captures in flight (%d such load-backs so far, %d stamped "
+            "their slots instead).",
+            _kept_loads,
+            _loads,
+        )
+
+
+def _stamps(num_rows: int) -> torch.Tensor:
+    global _loaded_at
+    if _loaded_at is None or _loaded_at.numel() < num_rows:
+        stamps = torch.zeros(num_rows, dtype=torch.int64)
+        if _loaded_at is not None:
+            stamps[: _loaded_at.numel()].copy_(_loaded_at)
+        _loaded_at = stamps
+    return _loaded_at
+
+
+def _awaits_deferred_backup(stamps: torch.Tensor, stamp: int) -> bool:
+    """Whether a deferred backup still to copy reads a slot stamped ``stamp``."""
+    return any(
+        bool((stamps[device] == stamp).any())
+        for entries in _deferred.values()
+        for _, device, _ in entries
+    )
+
+
+def loaded_since(output_id: int, out_cache_loc: torch.Tensor) -> Optional[torch.Tensor]:
+    """Which of ``out_cache_loc`` a load has written since the capture output
+    ``output_id`` was created, or None when it wrote none of them.
+
+    Such a slot was freed while the forward that writes it was in flight and now
+    holds the rows of the request that loaded it, so the capture must skip it.
+    """
+    global _skipping_outputs, _skipped_slots
+    started = _outstanding.get(output_id)
+    if started is None or started == _loads or _loaded_at is None:
+        return None
+    loaded = _loaded_at[out_cache_loc] > started
+    skipped = int(loaded.sum())
+    if not skipped:
+        return None
+    _skipping_outputs += 1
+    _skipped_slots += skipped
+    if _skipping_outputs & (_skipping_outputs - 1) == 0:
+        logger.info(
+            "HiCache carry: a capture output skipped %d of its %d slots, loaded "
+            "back while it was in flight (%d such outputs and %d slots so far, "
+            "%d load-backs stamped).",
+            skipped,
+            out_cache_loc.numel(),
+            _skipping_outputs,
+            _skipped_slots,
+            _loads,
+        )
+    return loaded
 
 
 def _never_backed_up(capturer) -> RuntimeError:
@@ -310,7 +400,7 @@ def finished_checkpoint_len(req, tree_cache, owned_kv_len: int) -> int:
 def register_output() -> int:
     """Called when a capture output with a host cache is created ahead of its D2H copy."""
     output_id = next(_output_ids)
-    _outstanding.add(output_id)
+    _outstanding[output_id] = _loads
     return output_id
 
 
@@ -345,7 +435,7 @@ def release_output(output_id: int) -> None:
     once it is dropped and will write none."""
     if not output_id:
         return
-    _outstanding.discard(output_id)
+    _outstanding.pop(output_id, None)
     # In order, so the latest load into a slot is the last one written again.
     for deferral_id in sorted(_waiters.pop(output_id, ())):
         waiting = _waiting.get(deferral_id)
@@ -413,7 +503,7 @@ def on_flush_cache() -> None:
 
 def reset() -> None:
     """Forget in-flight bookkeeping, e.g. when the capturers are destroyed."""
-    global _active
+    global _active, _loaded_at
     for finalizer in list(_tracked.values()):
         finalizer.detach()
     _tracked.clear()
@@ -423,3 +513,5 @@ def reset() -> None:
     _deferred.clear()
     _reloads.clear()
     _active = None
+    # The next capturers can hold another number of rows. ``_loads`` stays.
+    _loaded_at = None

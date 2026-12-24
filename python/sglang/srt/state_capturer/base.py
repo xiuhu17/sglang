@@ -142,7 +142,13 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
-        self.host_cache.buffer[self.out_cache_loc] = self.topk
+        out_cache_loc, topk = self.out_cache_loc, self.topk
+        # Before the id is handed back: slots HiCache loaded since this forward
+        # started now hold another request's rows.
+        loaded = hicache_carry.loaded_since(self.carry_output_id, out_cache_loc)
+        if loaded is not None:
+            out_cache_loc, topk = out_cache_loc[~loaded], topk[~loaded]
+        self.host_cache.buffer[out_cache_loc] = topk
         hicache_carry.release_output(self.take_carry_output_id())
 
 

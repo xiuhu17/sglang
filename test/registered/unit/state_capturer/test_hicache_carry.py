@@ -296,6 +296,692 @@ class TestInflightChunks(_CarryTestCase):
         self.assertFalse(hicache_carry._deferred)
 
 
+class TestLoadsWhileCapturesAreInFlight(_CarryTestCase):
+    """A load made while captures are in flight stamps its device slots; a capture
+    that started before the load leaves those slots alone when it lands."""
+
+    def _carried(self, host, seed):
+        """Rows an evicted request left in the carry at ``host``."""
+        rows = _rows(host.numel(), seed)
+        scratch = _slots((DEVICE_ROWS - host.numel(), DEVICE_ROWS))
+        self._write(scratch, rows)
+        hicache_carry.backup(scratch, host, HOST_ROWS)
+        self._write(scratch, torch.zeros_like(rows))
+        return rows
+
+    def _stash(self, slots, host):
+        req, pool = _req(slots)
+        with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+            hicache_carry.backup(slots, host, HOST_ROWS)
+
+    @staticmethod
+    def _land(outputs):
+        for output in outputs:
+            output.finalize()
+
+    def _assert_no_deferral(self):
+        self.assertFalse(hicache_carry._waiting)
+        self.assertFalse(hicache_carry._waiters)
+        self.assertFalse(hicache_carry._reloads)
+        self.assertFalse(hicache_carry._deferred)
+
+    def test_only_the_loaded_slots_are_skipped(self):
+        freed, loaded, host = _slots((0, 8)), _slots((4, 20)), _slots((500, 516))
+        rows, late_rows = self._carried(host, seed=30), _rows(8, seed=31)
+        late = self._output(freed, late_rows)
+
+        hicache_carry.load(host, loaded)
+        self._land(late)
+
+        self._assert_device(loaded, rows)
+        self._assert_device(_slots((0, 4)), late_rows[:4])
+
+    def test_the_loaded_rows_stay_when_their_host_rows_are_reused(self):
+        """The host copy can be dropped and its slots reused before the captures in
+        flight at the load have landed."""
+        loaded, host = _slots((4, 20)), _slots((500, 516))
+        rows = self._carried(host, seed=32)
+        late = self._output(_slots((0, 8)), _rows(8, seed=33))
+
+        hicache_carry.load(host, loaded)
+        self._carried(host, seed=34)
+        self._land(late)
+
+        self._assert_device(loaded, rows)
+
+    def test_the_latest_load_into_a_slot_is_the_one_kept(self):
+        first_host, second_host = _slots((500, 508)), _slots((600, 608))
+        first = self._carried(first_host, seed=35)
+        second = self._carried(second_host, seed=36)
+        late = self._output(_slots((0, 12)), _rows(12, seed=37))
+
+        hicache_carry.load(first_host, _slots((0, 8)))
+        self._assert_device(_slots((0, 8)), first)
+        # The request that loaded them is aborted; the forward that takes its slots
+        # is aborted in flight too, and another host hit takes some of them.
+        between_rows = _rows(12, seed=73)
+        between = self._output(_slots((0, 12)), between_rows)
+        hicache_carry.load(second_host, _slots((4, 12)))
+        self._land(late)
+        self._assert_device(_slots((0, 4)), first[:4])
+        self._land(between)
+
+        self._assert_device(_slots((0, 4)), between_rows[:4])
+        self._assert_device(_slots((4, 12)), second)
+
+    def test_a_forward_started_after_the_load_writes_the_slot(self):
+        """A load whose allocation then fails gives its slots back; the forward that
+        takes them next owns them, also while the older one is still in flight."""
+        slots, host = _slots((4, 20)), _slots((500, 516))
+        self._carried(host, seed=38)
+        older_rows, newer_rows = _rows(8, seed=39), _rows(16, seed=40)
+        older = self._output(_slots((0, 8)), older_rows)
+
+        hicache_carry.load(host, slots)
+        newer = self._output(slots, newer_rows)
+        # A later load elsewhere: the newer forward started before that one only.
+        hicache_carry.load(host, _slots((100, 116)))
+        self._land(older)
+        self._land(newer)
+
+        self._assert_device(_slots((0, 4)), older_rows[:4])
+        self._assert_device(slots, newer_rows)
+
+    def test_the_landing_order_does_not_decide_which_rows_stay(self):
+        """With two forwards in flight, the one that started before the load skips
+        the slot and the one that started after it writes it, whichever lands first."""
+        host = _slots((500, 508))
+        self._carried(host, seed=41)
+        for start, in_order in ((0, True), (100, False)):
+            with self.subTest(in_order=in_order):
+                slots = _slots((start, start + 8))
+                older = self._output(slots, _rows(8, seed=42))
+                hicache_carry.load(host, slots)
+                newer_rows = _rows(8, seed=43)
+                newer = self._output(slots, newer_rows)
+
+                for outputs in (older, newer) if in_order else (newer, older):
+                    self._land(outputs)
+
+                self._assert_device(slots, newer_rows)
+                self._assert_no_deferral()
+
+    def test_without_a_load_the_capture_is_written_as_it_is(self):
+        slots, rows = _slots((0, 8)), _rows(8, seed=44)
+        host = _slots((500, 508))
+        self._carried(host, seed=45)
+        for load in (False, True):
+            with self.subTest(load=load):
+                output = TopkCaptureOutput(
+                    out_cache_loc=slots, topk=rows, host_cache=self.experts.host_cache
+                )
+                if load:
+                    # Into slots this forward does not write.
+                    hicache_carry.load(host, _slots((100, 108)))
+                with mock.patch.object(self.experts.host_cache, "buffer") as buffer:
+                    output.finalize()
+
+                (written_slots, written_rows), _ = buffer.__setitem__.call_args
+                self.assertIs(written_slots, slots)
+                self.assertIs(written_rows, rows)
+
+    def test_a_load_with_no_capture_in_flight_stamps_nothing(self):
+        host = _slots((500, 516))
+        rows = self._carried(host, seed=46)
+        loads = hicache_carry._loads
+
+        hicache_carry.load(host, _slots((0, 16)))
+        late_rows = _rows(16, seed=47)
+        self._land(self._output(_slots((0, 16)), late_rows))
+
+        self.assertEqual(hicache_carry._loads, loads)
+        self.assertIsNone(hicache_carry._loaded_at)
+        self._assert_device(_slots((0, 16)), late_rows)
+        self.assertFalse(torch.equal(rows, late_rows))
+
+    def test_a_stamped_load_leaves_no_bookkeeping(self):
+        host = _slots((500, 516))
+        rows = self._carried(host, seed=48)
+        for start, end in ((0, "finalized"), (100, "released"), (200, "collected")):
+            with self.subTest(end=end):
+                loaded = _slots((start + 4, start + 20))
+                outputs = self._output(_slots((start, start + 8)), _rows(8, seed=49))
+
+                hicache_carry.load(host, loaded)
+                self._assert_no_deferral()
+                if end == "finalized":
+                    self._land(outputs)
+                elif end == "released":
+                    for output in outputs:
+                        output.release()
+                else:
+                    with self.assertLogs(hicache_carry.logger, "WARNING"):
+                        del outputs
+                        gc.collect()
+
+                self._assert_device(loaded, rows)
+                self.assertFalse(hicache_carry._outstanding)
+                self._assert_no_deferral()
+
+    def test_a_capture_landing_after_a_reset_is_written_whole(self):
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        self._carried(host, seed=50)
+        late_rows = _rows(16, seed=51)
+        late = self._output(slots, late_rows)
+        hicache_carry.load(host, slots)
+        gone = (self.experts, self.indexer)
+
+        hicache_carry.reset()
+        # The next capturers load the same slots while one of their forwards runs.
+        self.experts, self.indexer = _capturer("routed_experts"), _capturer("indexer")
+        hicache_carry._capturers.return_value = [self.experts, self.indexer]
+        rows = self._carried(host, seed=74)
+        inflight = self._output(_slots((100, 108)), _rows(8, seed=75))
+        hicache_carry.load(host, slots)
+        self._land(late)
+        self._land(inflight)
+
+        for capturer in gone:
+            self.assertTrue(torch.equal(capturer.host_cache.buffer[slots], late_rows))
+        self._assert_device(slots, rows)
+
+    def test_a_reset_forgets_the_stamps_of_the_capturers_that_are_gone(self):
+        host = _slots((500, 516))
+        self._carried(host, seed=52)
+        late = self._output(_slots((0, 8)), _rows(8, seed=53))
+        hicache_carry.load(host, _slots((0, 16)))
+        self._land(late)
+
+        hicache_carry.reset()
+        self.experts, self.indexer = _capturer("routed_experts"), _capturer("indexer")
+        for capturer in (self.experts, self.indexer):
+            capturer.host_cache.buffer = torch.zeros(
+                (2 * DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32
+            )
+        hicache_carry._capturers.return_value = [self.experts, self.indexer]
+        rows = self._carried(host, seed=54)
+        slots = torch.cat([_slots((0, 16)), _slots((DEVICE_ROWS, DEVICE_ROWS + 16))])
+        owned_rows = _rows(32, seed=55)
+        owned = self._output(slots, owned_rows)
+        loaded = _slots((DEVICE_ROWS + 100, DEVICE_ROWS + 116))
+        hicache_carry.load(host, loaded)
+        self._land(owned)
+
+        self._assert_device(slots, owned_rows)
+        self._assert_device(loaded, rows)
+
+    def test_the_stamps_are_kept_when_the_capturers_get_more_rows(self):
+        """As when the capturers are set again without the old ones being destroyed."""
+        host = _slots((500, 516))
+        rows = self._carried(host, seed=76)
+        late = self._output(_slots((0, 8)), _rows(8, seed=77))
+        hicache_carry.load(host, _slots((4, 20)))
+
+        for capturer in (self.experts, self.indexer):
+            buffer = torch.zeros((2 * DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32)
+            buffer[:DEVICE_ROWS] = capturer.host_cache.buffer
+            capturer.host_cache.buffer = buffer
+        beyond = _slots((DEVICE_ROWS + 4, DEVICE_ROWS + 20))
+        hicache_carry.load(host, beyond)
+        self._land(late)
+
+        self._assert_device(_slots((4, 20)), rows)
+        self._assert_device(beyond, rows)
+
+    def test_the_stamps_cover_the_capturer_that_holds_the_most_rows(self):
+        self.indexer.host_cache.buffer = torch.zeros(
+            (2 * DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32
+        )
+        host = _slots((500, 516))
+        rows = self._carried(host, seed=84)
+        beyond, beyond_rows = _slots((DEVICE_ROWS, DEVICE_ROWS + 8)), _rows(8, seed=85)
+        output = TopkCaptureOutput(
+            out_cache_loc=beyond, topk=beyond_rows, host_cache=self.indexer.host_cache
+        )
+
+        hicache_carry.load(host, _slots((0, 16)))
+        output.finalize()
+
+        self._assert_device(_slots((0, 16)), rows)
+        self.assertTrue(
+            torch.equal(self.indexer.host_cache.buffer[beyond], beyond_rows)
+        )
+
+    def test_the_output_returned_through_the_pipeline_skips_what_was_loaded_since_its_first_stage(
+        self,
+    ):
+        from sglang.srt.managers import scheduler_pp_mixin
+        from sglang.srt.state_capturer import routed_experts
+
+        slots, loaded, host = _slots((0, 16)), _slots((8, 24)), _slots((500, 516))
+        rows, final = self._carried(host, seed=56), _rows(16, seed=57)
+        first_stage = TopkCaptureOutput(
+            out_cache_loc=slots,
+            topk=_rows(16, seed=58),
+            host_cache=self.experts.host_cache,
+        )
+        source = scheduler_pp_mixin._pp_routed_experts_source(
+            SimpleNamespace(routed_experts_output=first_stage)
+        )
+        hicache_carry.load(host, loaded)
+
+        with (
+            mock.patch.object(
+                routed_experts, "get_global_experts_capturer", return_value=self.experts
+            ),
+            mock.patch.object(routed_experts, "async_d2h", side_effect=lambda t: t),
+        ):
+            returned = routed_experts.returned_routed_experts_output(
+                rows=final, source=source
+            )
+        returned.finalize()
+
+        buffer = self.experts.host_cache.buffer
+        self.assertTrue(torch.equal(buffer[_slots((0, 8))], final[:8]))
+        self.assertTrue(torch.equal(buffer[loaded], rows))
+        self.assertFalse(hicache_carry._outstanding)
+
+    def test_each_capturers_output_skips_the_loaded_slots_when_it_lands(self):
+        """The two capturers' outputs of one forward land one after the other."""
+        cache = self.indexer.host_cache
+        freed, loaded, host = _slots((0, 8)), _slots((4, 20)), _slots((500, 516))
+        rows = self._carried(host, seed=59)
+        experts_rows, indexer_rows = _rows(8, seed=60), _rows(8, seed=61)
+        experts_output, indexer_output = (
+            TopkCaptureOutput(
+                out_cache_loc=freed, topk=topk, host_cache=capturer.host_cache
+            )
+            for capturer, topk in (
+                (self.experts, experts_rows),
+                (self.indexer, indexer_rows),
+            )
+        )
+        hicache_carry.load(host, loaded)
+
+        experts_output.finalize()
+        self._assert_device(loaded, rows)
+        self.assertTrue(
+            torch.equal(self.experts.host_cache.buffer[:4], experts_rows[:4])
+        )
+        self.assertFalse(cache.buffer[:4].any())
+        indexer_output.finalize()
+
+        self._assert_device(loaded, rows)
+        self.assertTrue(torch.equal(cache.buffer[:4], indexer_rows[:4]))
+        self._assert_no_deferral()
+
+    def test_a_load_into_a_slot_a_deferred_backup_waits_for_leaves_the_backup_its_capture(
+        self,
+    ):
+        """A stashed chunk is aborted before its capture lands and a host hit takes
+        its slots: the backup still carries the rows the capture writes there."""
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        loaded, loaded_host = _slots((4, 12)), _slots((600, 608))
+        captured = _rows(16, seed=62)
+        rows = self._carried(loaded_host, seed=63)
+        outputs = self._output(slots, captured)
+        self._stash(slots, host)
+
+        hicache_carry.load(loaded_host, loaded)
+        self.assertEqual(len(hicache_carry._reloads), 1)
+        self._land(outputs)
+
+        self._assert_device(loaded, rows)
+        hicache_carry.load(host, _slots((200, 216)))
+        self._assert_device(_slots((200, 216)), captured)
+        self._assert_no_deferral()
+
+    def test_a_load_after_one_that_kept_a_copy_is_written_after_it(self):
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        first_host, second_host = _slots((600, 608)), _slots((700, 708))
+        captured = _rows(16, seed=64)
+        first = self._carried(first_host, seed=65)
+        second = self._carried(second_host, seed=66)
+        outputs = self._output(slots, captured)
+        self._stash(slots, host)
+
+        hicache_carry.load(first_host, _slots((12, 20)))
+        # Slots 16-19 are freed again and loaded again; no deferred backup waits
+        # for them, but the first load's copy is still to be written to them.
+        hicache_carry.load(second_host, _slots((16, 24)))
+        self.assertEqual(len(hicache_carry._reloads), 2)
+        self._land(outputs)
+
+        self._assert_device(_slots((12, 16)), first[:4])
+        self._assert_device(_slots((16, 24)), second)
+        hicache_carry.load(host, _slots((200, 216)))
+        self._assert_device(_slots((200, 216)), captured)
+        self._assert_no_deferral()
+
+    def test_a_kept_copy_stays_when_its_host_rows_are_reused(self):
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        loaded, loaded_host = _slots((4, 12)), _slots((600, 608))
+        rows = self._carried(loaded_host, seed=78)
+        outputs = self._output(slots, _rows(16, seed=79))
+        self._stash(slots, host)
+
+        hicache_carry.load(loaded_host, loaded)
+        self._carried(loaded_host, seed=80)
+        self._land(outputs)
+
+        self._assert_device(loaded, rows)
+        self._assert_no_deferral()
+
+    def test_a_load_that_kept_a_copy_leaves_no_stamp_on_its_slots(self):
+        """The forward that takes the slots once the copy is written owns them."""
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        loaded_host = _slots((600, 608))
+        self._carried(loaded_host, seed=81)
+        outputs = self._output(slots, _rows(16, seed=82))
+        self._stash(slots, host)
+        hicache_carry.load(loaded_host, _slots((4, 12)))
+        self._land(outputs)
+
+        newer_rows = _rows(16, seed=83)
+        newer = self._output(slots, newer_rows)
+        hicache_carry.load(loaded_host, _slots((100, 108)))
+        self._land(newer)
+
+        self._assert_device(slots, newer_rows)
+        self._assert_no_deferral()
+
+    def test_a_slot_stashed_after_it_was_loaded_carries_the_loaded_rows(self):
+        prefix, chunk, host = _slots((0, 16)), _slots((16, 24)), _slots((500, 524))
+        prefix_host = _slots((600, 616))
+        rows, chunk_rows = self._carried(prefix_host, seed=67), _rows(8, seed=68)
+        late = self._output(_slots((0, 8)), _rows(8, seed=69))
+
+        hicache_carry.load(prefix_host, prefix)
+        # The request that loaded its prefix runs a chunk and is stashed.
+        outputs = self._output(chunk, chunk_rows)
+        self._stash(_slots((0, 24)), host)
+        self._assert_device(prefix, rows)
+        self._land(late)
+        self._land(outputs)
+
+        self._assert_device(prefix, rows)
+        hicache_carry.load(host, _slots((200, 224)))
+        self._assert_device(_slots((200, 224)), torch.cat([rows, chunk_rows]))
+        self._assert_no_deferral()
+
+    def test_the_first_skips_and_kept_copies_are_logged(self):
+        host = _slots((500, 516))
+        self._carried(host, seed=70)
+        with (
+            mock.patch.multiple(
+                hicache_carry, _kept_loads=0, _skipping_outputs=0, _skipped_slots=0
+            ),
+            self.assertLogs(hicache_carry.logger, "INFO") as logs,
+        ):
+            for start in (0, 100, 200):
+                late = self._output(_slots((start, start + 8)), _rows(8, seed=71))
+                hicache_carry.load(host, _slots((start + 4, start + 20)))
+                self._land(late)
+            outputs = self._output(_slots((300, 316)), _rows(16, seed=72))
+            self._stash(_slots((300, 316)), _slots((700, 716)))
+            hicache_carry.load(host, _slots((304, 320)))
+            self._land(outputs)
+
+        # Each forward lands two outputs: the 1st, 2nd and 4th of the six are logged.
+        skipped = [line for line in logs.output if "skipped 4 of its 8 slots" in line]
+        self.assertEqual(len(skipped), 3)
+        self.assertIn("4 such outputs and 16 slots so far", skipped[-1])
+        kept = [line for line in logs.output if "kept a copy" in line]
+        self.assertEqual(len(kept), 1)
+        self.assertIn(
+            f"1 such load-backs so far, {hicache_carry._loads} stamped", kept[0]
+        )
+
+
+class _Thing:
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+class _Schedule:
+    """A random overlap or pipeline schedule, and a ledger of the rows every owned
+    device slot and every carried host row must hold after each of its events.
+
+    Chunks run (their captures land later, in the order they started), are
+    stashed, backed up, freed (also while their forward is in flight) and loaded
+    back into the slots freed last.
+    """
+
+    EVENTS = ("forward", "land", "free", "stash", "backup", "load", "drop")
+    WEIGHTS = (3, 3, 4, 2, 1, 4, 1)
+
+    def __init__(self, test, seed, carry=hicache_carry):
+        self.test, self.carry, self.rng = test, carry, random.Random(seed)
+        self.depth = self.rng.choice((1, 2, 3))
+        self.row_seed = 100_000 * (seed + 1)
+        self.free_device = list(range(DEVICE_ROWS))
+        self.free_host = list(range(HOST_ROWS))
+        self.inflight = []  # forwards that have not landed, oldest first
+        self.chunks = []  # chunks that own their device slots
+        self.groups = []  # host copies that can still be loaded
+        self.backups = []  # deferred backups that have not copied their rows yet
+        self.rewrites = []  # per load that kept a copy: the forwards it waits for
+        self.rows = torch.zeros((DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32)
+        self.final = torch.zeros(DEVICE_ROWS, dtype=torch.bool)
+        self.host_rows = torch.zeros((HOST_ROWS, LAYERS, TOPK), dtype=torch.int32)
+        self.host_ready = torch.zeros(HOST_ROWS, dtype=torch.bool)
+        self.loads = self.kept = 0
+
+    def step(self):
+        event = self.rng.choices(self.EVENTS, self.WEIGHTS)[0]
+        getattr(self, "_" + event)()
+        return event
+
+    def finish(self):
+        while self.inflight:
+            self._land()
+
+    def problems(self):
+        """What a reader of the capturers and the carry would get wrong now."""
+        found = []
+        for capturer in (self.test.experts, self.test.indexer):
+            name = capturer.host_cache.name
+            buffer = capturer.host_cache.buffer
+            if not torch.equal(buffer[self.final], self.rows[self.final]):
+                found.append(f"{name}: an owned device slot holds another row")
+            carry = getattr(capturer, "_hicache_carry", None)
+            if carry is None:
+                continue
+            if not carry.valid[self.host_ready].all():
+                found.append(f"{name}: a carried host row is not valid")
+            if not torch.equal(
+                carry.store[self.host_ready], self.host_rows[self.host_ready]
+            ):
+                found.append(f"{name}: a carried host row holds another row")
+        return found
+
+    def _take(self, free, n, blocked=()):
+        usable = [slot for slot in free if slot not in blocked]
+        if len(usable) < n:
+            return None
+        taken = usable[-n:] if self.rng.random() < 0.7 else self.rng.sample(usable, n)
+        for slot in taken:
+            free.remove(slot)
+        return torch.tensor(taken, dtype=torch.int64)
+
+    def _pick(self, running):
+        """A chunk; with probability ``running`` one whose forward is in flight."""
+        chunks = [chunk for chunk in self.chunks if chunk.forward is not None]
+        if not chunks or self.rng.random() >= running:
+            chunks = self.chunks
+        return self.rng.choice(chunks)
+
+    def _settle(self, chunk):
+        if chunk.forward is None and not chunk.waits:
+            self.rows[chunk.slots] = chunk.rows
+            self.final[chunk.slots] = True
+
+    def _carry_group(self, chunk, host, waits):
+        group = _Thing(host=host, rows=chunk.rows, waits=waits)
+        self.groups.append(group)
+        self._ready(group)
+
+    def _ready(self, group):
+        if not group.waits and group in self.groups:
+            self.host_rows[group.host] = group.rows
+            self.host_ready[group.host] = True
+
+    def _forward(self):
+        if len(self.inflight) >= self.depth:
+            return
+        slots = self._take(self.free_device, self.rng.randint(1, 12))
+        if slots is None:
+            return
+        self.row_seed += 1
+        rows = _rows(slots.numel(), self.row_seed)
+        chunk = _Thing(slots=slots, rows=rows, waits=set())
+        chunk.forward = _Thing(outputs=self.test._output(slots, rows))
+        self.chunks.append(chunk)
+        self.inflight.append(chunk.forward)
+
+    def _land(self):
+        if not self.inflight:
+            return
+        forward = self.inflight.pop(0)
+        for output in forward.outputs:
+            output.finalize()
+        for waits in (
+            [chunk.waits for chunk in self.chunks]
+            + [backup.waits for backup in self.backups]
+            + self.rewrites
+        ):
+            waits.discard(forward)
+        for chunk in self.chunks:
+            if chunk.forward is forward:
+                chunk.forward = None
+            self._settle(chunk)
+        self.backups = [backup for backup in self.backups if backup.waits]
+        self.rewrites = [waits for waits in self.rewrites if waits]
+        for group in self.groups:
+            self._ready(group)
+
+    def _free(self):
+        if not self.chunks:
+            return
+        # Mostly a chunk whose forward is in flight: an abort, or a stop token.
+        chunk = self._pick(running=0.6)
+        self.chunks.remove(chunk)
+        self.final[chunk.slots] = False
+        self.free_device.extend(chunk.slots.tolist())
+
+    def _stash(self):
+        """A backup inside ``deferring_inflight``: it waits for the captures in flight."""
+        if not self.chunks:
+            return
+        chunk = self._pick(running=0.5)
+        host = self._take(self.free_host, chunk.slots.numel())
+        if host is None:
+            return
+        req, pool = _req(chunk.slots)
+        with self.carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+            self.carry.backup(chunk.slots, host, HOST_ROWS)
+        waits = set(self.inflight)
+        if waits:
+            self.backups.append(
+                _Thing(
+                    device=set(chunk.slots.tolist()), waits=waits, capture=chunk.forward
+                )
+            )
+        self._carry_group(chunk, host, waits)
+
+    def _backup(self):
+        """A backup of rows that are final, as at a finished request's checkpoint."""
+        final = [c for c in self.chunks if c.forward is None and not c.waits]
+        if not final:
+            return
+        chunk = self.rng.choice(final)
+        host = self._take(self.free_host, chunk.slots.numel())
+        if host is None:
+            return
+        self.carry.backup(chunk.slots, host, HOST_ROWS)
+        self._carry_group(chunk, host, set())
+
+    def _load(self):
+        ready = [group for group in self.groups if not group.waits]
+        if not ready:
+            return
+        group = self.rng.choice(ready)
+        # A slot whose deferred backup still waits, but not for the capture that
+        # writes the slot: a stashed chunk keeps its slots until it is copied.
+        blocked = set()
+        for backup in self.backups:
+            if backup.capture not in self.inflight:
+                blocked |= backup.device
+        slots = self._take(self.free_device, group.host.numel(), blocked)
+        if slots is None:
+            return
+        taken = set(slots.tolist())
+        kept = bool(self.inflight) and (
+            bool(self.rewrites) or any(backup.device & taken for backup in self.backups)
+        )
+        self.carry.load(group.host, slots)
+        self.loads += bool(self.inflight)
+        self.kept += kept
+        chunk = _Thing(
+            slots=slots,
+            rows=group.rows,
+            forward=None,
+            waits=set(self.inflight) if kept else set(),
+        )
+        if kept:
+            self.rewrites.append(chunk.waits)
+        self.chunks.append(chunk)
+        self._settle(chunk)
+
+    def _drop(self):
+        """The host copy is dropped; its slots serve a later backup."""
+        if not self.groups:
+            return
+        group = self.rng.choice(self.groups)
+        self.groups.remove(group)
+        self.host_ready[group.host] = False
+        self.free_host.extend(group.host.tolist())
+
+
+class TestRandomSchedules(_CarryTestCase):
+    def test_every_owned_slot_and_carried_row_holds_its_rows_after_every_event(self):
+        skipped, kept, stamped = 0, 0, 0
+        for seed in range(12):
+            hicache_carry.reset()
+            self.experts, self.indexer = (
+                _capturer("routed_experts"),
+                _capturer("indexer"),
+            )
+            hicache_carry._capturers.return_value = [self.experts, self.indexer]
+            before = (
+                hicache_carry._skipped_slots,
+                hicache_carry._kept_loads,
+                hicache_carry._loads,
+            )
+            schedule = _Schedule(self, seed)
+            for step in range(400):
+                event = schedule.step()
+                self.assertEqual(schedule.problems(), [], (seed, step, event))
+            schedule.finish()
+
+            self.assertEqual(schedule.problems(), [], seed)
+            self.assertEqual(hicache_carry._kept_loads - before[1], schedule.kept)
+            self.assertEqual(
+                hicache_carry._loads - before[2], schedule.loads - schedule.kept
+            )
+            self.assertFalse(hicache_carry._outstanding)
+            self.assertFalse(hicache_carry._waiting)
+            self.assertFalse(hicache_carry._waiters)
+            self.assertFalse(hicache_carry._deferred)
+            self.assertFalse(hicache_carry._reloads)
+            skipped += hicache_carry._skipped_slots - before[0]
+            kept += schedule.kept
+            stamped += schedule.loads - schedule.kept
+        self.assertGreater(skipped, 100)
+        self.assertGreater(kept, 20)
+        self.assertGreater(stamped, 200)
+
+
 class TestCaptureOutputLifecycle(_CarryTestCase):
     """Every output a deferral waits for must end: finalized, released, or handed
     to the output that writes its rows. One that never ends would hold every
