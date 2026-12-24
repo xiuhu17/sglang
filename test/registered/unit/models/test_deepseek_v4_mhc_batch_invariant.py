@@ -1,4 +1,4 @@
-"""Batch-invariant mode keeps one mHC post and combine-norm kernel per row count."""
+"""Batch-invariant mode keeps one mHC post and combine-norm kernel for every row count."""
 
 import unittest
 from types import SimpleNamespace
@@ -44,7 +44,7 @@ class _Launch:
         return lambda *args, **kwargs: self.calls.append((grid, kwargs["num_warps"]))
 
 
-def _combine_norm_launches(rows: int, batch_invariant: bool):
+def _combine_norm_launches(rows: int, batch_invariant: bool, x=None):
     grid_split, prefill = _Launch(), _Launch()
     with (
         patch.object(
@@ -56,7 +56,7 @@ def _combine_norm_launches(rows: int, batch_invariant: bool):
         patch.object(combine_norm, "_hc_combine_norm_prefill", prefill),
     ):
         combine_norm.hc_combine_norm(
-            torch.empty((rows, 20480), dtype=torch.bfloat16),
+            torch.empty((rows, 20480), dtype=torch.bfloat16) if x is None else x,
             torch.empty((rows, 4)),
             torch.empty(5120, dtype=torch.bfloat16),
             1e-6,
@@ -122,6 +122,18 @@ class TestMhcKernelChoiceBatchInvariant(unittest.TestCase):
                 else:
                     self.assertEqual(prefill, [])
                     self.assertEqual([warps for _, warps in grid_split], [8])
+
+    def test_combine_norm_refuses_rows_past_the_grid_split_32_bit_offsets(self):
+        # Shape and strides only: this many rows of 20480 would be 4 GiB.
+        rows = 2**31 // 20480 + 1
+        unallocated = SimpleNamespace(
+            shape=(rows, 20480),
+            dtype=torch.bfloat16,
+            device="cpu",
+            stride=lambda dim: (20480, 1)[dim],
+        )
+        with self.assertRaisesRegex(AssertionError, "grid-split"):
+            _combine_norm_launches(rows, True, unallocated)
 
     def test_post_runs_one_kernel_at_every_row_count(self):
         self.assertEqual({_post_kernel(rows, True) for rows in ROWS}, {"generic"})

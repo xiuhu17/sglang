@@ -815,7 +815,7 @@ def _post_fusion(
         and cfg.mult == 4
         and get_parallel().attn_dp_size == 1
         and not cfg.cp_prefill
-        # Its post and norm arithmetic differ from the path below 4096 rows.
+        # Its norm reduction differs from the path below 4096 rows.
         and not is_batch_invariant_mode_enabled()
     ):
         from sglang.kernels.ops.layernorm.mhc_post_combine_norm_prefill import (

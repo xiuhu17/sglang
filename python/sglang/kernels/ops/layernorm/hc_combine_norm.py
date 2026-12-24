@@ -84,6 +84,9 @@ def hc_combine_norm(
             x, pre, weight, y, x.stride(0), pre.stride(0), eps, num_warps=4
         )
         return y
+    # The grid-split kernel computes its row offsets in 32 bits; batch-invariant
+    # mode is what brings 4096 rows or more to it.
+    assert m * x.stride(0) < 2**31, "too many rows for the grid-split kernel"
     # Four CTAs per row trade redundant statistics for more concurrent loads
     # when only a few speculative tokens are being processed; wider batches have
     # enough rows to split the 5120 columns fewer ways.

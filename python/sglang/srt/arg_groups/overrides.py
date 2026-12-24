@@ -1344,9 +1344,10 @@ def _deterministic_attention_backend(view: Any) -> dict:
     elif view.attention_backend == "dsv4" and dsv4_opt_in:
         logger.warning(
             "Deterministic inference covers the dsv4 attention backend only in part: "
-            "GEMM, reduction and mHC kernels no longer depend on the row count, while "
-            "the dsv4 attention, indexer and compressed-KV kernels are unchanged. "
-            "Outputs are not bitwise reproducible."
+            "the batch-invariant GEMM and reduction ops, and on Blackwell the mHC post "
+            "and combine-norm kernel choices. The wo_a and small-matrix GEMM paths, the "
+            "TP collective mHC and the dsv4 attention, indexer and compressed-KV kernels "
+            "still pick variants by row count. Outputs are not bitwise reproducible."
         )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
