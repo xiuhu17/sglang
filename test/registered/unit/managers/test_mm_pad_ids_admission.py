@@ -73,13 +73,11 @@ def _embed_text_then_image(stray_pad_ids):
     image_ids = torch.arange(1, SEQ_LEN + 1)
     image_ids[SPAN[0] : SPAN[1] + 1] = torch.tensor(item.padding_sequence(IMAGE_ROWS))
     embeds, _ = mm_utils.embed_mm_inputs(
-        # as a model passes a request without media
-        mm_inputs_list=[
-            MultimodalInputs(mm_items=[]),
-            MultimodalInputs(mm_items=[item], im_token_id=IMAGE_TOKEN_ID),
-        ],
-        extend_prefix_lens=[0, 0],
-        extend_seq_lens=[SEQ_LEN, SEQ_LEN],
+        # As a model calls it: the ids of the whole batch, the inputs and
+        # lengths of the requests with media only.
+        mm_inputs_list=[MultimodalInputs(mm_items=[item], im_token_id=IMAGE_TOKEN_ID)],
+        extend_prefix_lens=[0],
+        extend_seq_lens=[SEQ_LEN],
         input_ids=torch.cat([text_ids, image_ids]),
         input_embedding=nn.Embedding(VOCAB, HIDDEN),
         multimodal_model=_FakeVLM(),
@@ -171,11 +169,18 @@ def _scheduler(*, is_multimodal=True):
     return scheduler
 
 
-def _recv_req(input_ids, *, mm_inputs=None, session_params=None, input_embeds=None):
+def _recv_req(
+    input_ids,
+    *,
+    mm_inputs=None,
+    session_params=None,
+    input_embeds=None,
+    session_id=None,
+):
     return TokenizedGenerateReqInput(
         rid="r",
         input_text="",
-        input_ids=array("q", input_ids),
+        input_ids=None if input_ids is None else array("q", input_ids),
         input_embeds=input_embeds,
         mm_inputs=mm_inputs,
         token_type_ids=None,
@@ -186,6 +191,7 @@ def _recv_req(input_ids, *, mm_inputs=None, session_params=None, input_embeds=No
         token_ids_logprob=None,
         stream=False,
         session_params=session_params,
+        session_id=session_id,
         bootstrap_port=1,
     )
 
@@ -241,6 +247,9 @@ class TestPadIdAdmission(CustomTestCase):
     def test_requests_that_may_hold_these_ids_pass(self):
         text = [5, 6, 7, 8]
         image = MultimodalInputs(mm_items=[_image_item()])
+        embeds = [[0.0] * HIDDEN] * 3
+        radix_native = _scheduler()
+        radix_native.enable_session_radix_cache = True
         cases = {
             "text": (_scheduler(), _recv_req(text)),
             "largest token id below the pad ids": (
@@ -260,7 +269,17 @@ class TestPadIdAdmission(CustomTestCase):
             # Their ids are placeholders the scheduler writes itself.
             "input embeddings": (
                 _scheduler(),
-                _recv_req(_pad_ids(1), input_embeds=[[0.0] * HIDDEN] * 3),
+                _recv_req(_pad_ids(1), input_embeds=embeds),
+            ),
+            # The same route, whichever session the request names besides.
+            "input embeddings in a radix-native session": (
+                radix_native,
+                _recv_req(
+                    _pad_ids(1),
+                    input_embeds=embeds,
+                    session_params=SessionParams(id="s"),
+                    session_id="native",
+                ),
             ),
         }
         for name, (scheduler, recv_req) in cases.items():
@@ -327,6 +346,41 @@ class TestPadIdAdmission(CustomTestCase):
                 self.assertEqual(session.turns, {})
                 self.assertFalse(session._inflight)
                 scheduler._add_request_to_queue.assert_not_called()
+
+    def test_session_turn_with_input_embeds_is_judged_by_its_ids(self):
+        """A session builds its turn from input_ids and drops input_embeds."""
+        embeds = [[0.0] * HIDDEN] * 2
+        for streaming in (False, True):
+            with self.subTest(streaming=streaming):
+                scheduler = _scheduler()
+                session = _open_session(scheduler, streaming=streaming)
+                req = _handle(
+                    scheduler,
+                    _recv_req(
+                        [5] + _pad_ids(1),
+                        input_embeds=embeds,
+                        session_params=SessionParams(id="s"),
+                    ),
+                )
+                self.assertEqual(
+                    req.finished_reason.status_code, HTTPStatus.BAD_REQUEST
+                )
+                self.assertEqual(session.turns, {})
+                self.assertFalse(session._inflight)
+                scheduler._add_request_to_queue.assert_not_called()
+
+    def test_session_turn_without_ids_is_left_to_its_session(self):
+        scheduler = _scheduler()
+        session = _open_session(scheduler, streaming=False)
+        session.create_req = MagicMock(side_effect=_Admitted)
+        turn = _recv_req(
+            None,
+            input_embeds=[[0.0] * HIDDEN] * 2,
+            session_params=SessionParams(id="s"),
+        )
+        with self.assertRaises(_Admitted):
+            scheduler.handle_generate_request(turn)
+        self.assertEqual(scheduler.created, [])
 
 
 if __name__ == "__main__":

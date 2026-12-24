@@ -765,6 +765,12 @@ def test_host_tier_shares_like_the_device_tree():
         assert scheduler._mm_shared_cache_page_size() == 256
 
 
+def test_host_tier_that_only_buffers_keeps_every_image_request_apart():
+    scheduler = _scheduler(**_HOST_TIER)
+    with get_context().override_server_args(hicache_host_memory_mode="buffer_only"):
+        assert scheduler._mm_shared_cache_page_size() is None
+
+
 def test_dspark_draft_shares_like_no_draft():
     scheduler = _scheduler(page_size=256, spec_algorithm=SpeculativeAlgorithm.DSPARK)
     with get_context().override_server_args():
