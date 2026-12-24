@@ -1634,7 +1634,15 @@ class MQALayer(MqaAttentionBase):
                 self.wq_b.weight_scale_inv.data = sf.contiguous()
                 method.weight_block_size = [16, block_k]
         wo_a = self.wo_a.weight.view(self.n_local_groups, self.o_lora_rank, -1)
-        self.mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
+        mega_wo_a = quantize_wo_a(interleave_output_columns(wo_a))
+        if self.mega_wo_a is None:
+            self.mega_wo_a = mega_wo_a
+        else:
+            # A captured CUDA graph reads the pair by address, so a later load
+            # writes the new weights into the tensors it already holds.
+            for held, new in zip(self.mega_wo_a, mega_wo_a, strict=True):
+                assert held.shape == new.shape and held.dtype == new.dtype
+                held.copy_(new)
 
     def accepts_deepgemm_mxfp8_input(self) -> bool:
         return self.fuse_wqa_wkv and self.wqkv_a.deepgemm_mxfp8_input
