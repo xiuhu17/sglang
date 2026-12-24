@@ -690,7 +690,12 @@ def handle_deterministic_inference(server_args: Any):
                     "implements on those archs."
                 )
 
-        if attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND:
+        if (
+            attention_backend not in RADIX_SUPPORTED_DETERMINISTIC_ATTENTION_BACKEND
+            # dsv4 gets here only through SGLANG_DSV4_PARTIAL_DETERMINISTIC, which
+            # makes no promise about cached prefixes and keeps the cache.
+            and attention_backend != "dsv4"
+        ):
             # Currently, only certain backends support radix cache. Support for other backends is in progress
             declare_resolution(
                 server_args,

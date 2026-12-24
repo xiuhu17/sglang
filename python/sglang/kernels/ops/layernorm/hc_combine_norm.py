@@ -5,6 +5,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.quantization.mxfp8_epilogue import mxfp8_epilogue
+from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
 
 @triton.jit
@@ -69,15 +70,16 @@ def hc_combine_norm(
 ) -> torch.Tensor:
     """Fuse four-stream combine and RMSNorm for BF16 batches of width 5120.
 
-    Every row count takes the same per-row reduction in the same order, so the
-    result is batch-invariant across the grid-split variants below."""
+    The grid-split variants share one per-row reduction order. The prefill
+    kernel reduces across four warps instead of eight, so batch-invariant mode
+    keeps the grid-split kernel at every row count."""
     m = x.shape[0]
     assert x.shape == (m, 20480)
     assert pre.shape == (m, 4) and pre.stride(1) == 1
     assert weight.shape == (5120,) and weight.is_contiguous()
     assert x.dtype == weight.dtype == torch.bfloat16 and x.stride(1) == 1
     y = torch.empty((m, 5120), dtype=x.dtype, device=x.device)
-    if m >= 4096:
+    if m >= 4096 and not is_batch_invariant_mode_enabled():
         _hc_combine_norm_prefill[(m,)](
             x, pre, weight, y, x.stride(0), pre.stride(0), eps, num_warps=4
         )

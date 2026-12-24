@@ -2173,6 +2173,42 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with self.assertRaises(ValueError):
             _deterministic_attention_backend(view)
 
+    def test_deterministic_dsv4_needs_the_partial_opt_in(self):
+        """dsv4 is covered only in part, so it starts only when asked for and
+        the opt-in admits no other backend."""
+        from sglang.srt.arg_groups.model_override_base import ResolvedView
+        from sglang.srt.arg_groups.overrides import _deterministic_attention_backend
+
+        def check(attention_backend="dsv4", **phases):
+            fields = {
+                "enable_deterministic_inference": True,
+                "attention_backend": attention_backend,
+                "prefill_attention_backend": None,
+                "decode_attention_backend": None,
+                **phases,
+            }
+            return _deterministic_attention_backend(
+                ResolvedView(SimpleNamespace(**fields))
+            )
+
+        for phases in (
+            {},
+            {"prefill_attention_backend": "dsv4"},
+            {"decode_attention_backend": "dsv4"},
+        ):
+            with self.subTest(phases=phases):
+                with envs.SGLANG_DSV4_PARTIAL_DETERMINISTIC.override(False):
+                    with self.assertRaisesRegex(
+                        ValueError, "SGLANG_DSV4_PARTIAL_DETERMINISTIC=1"
+                    ):
+                        check(**phases)
+                with envs.SGLANG_DSV4_PARTIAL_DETERMINISTIC.override(True):
+                    self.assertEqual(check(**phases), {})
+
+        with envs.SGLANG_DSV4_PARTIAL_DETERMINISTIC.override(True):
+            with self.assertRaises(ValueError):
+                check(attention_backend="flashmla")
+
     def test_deterministic_incompatible_phase_backend_raises(self):
         from sglang.srt.arg_groups.model_override_base import ResolvedView
         from sglang.srt.arg_groups.overrides import _deterministic_attention_backend

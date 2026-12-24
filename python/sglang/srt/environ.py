@@ -1736,6 +1736,13 @@ class Envs:
     # Deterministic inference and all-reduce
     # ===================================================================
     SGLANG_ENABLE_DETERMINISTIC_INFERENCE = EnvBool(False)
+    # Let --enable-deterministic-inference start with the dsv4 attention backend.
+    # Coverage is partial: the batch-invariant GEMM and reduction ops, and on
+    # Blackwell one mHC post and combine-norm kernel at every row count. The dsv4
+    # attention, indexer and compressed-KV kernels still pick variants by row
+    # count, a cached prefix is not promised to leave the result unchanged, and
+    # repeated runs are not bitwise identical.
+    SGLANG_DSV4_PARTIAL_DETERMINISTIC = EnvBool(False)
     # Use 1-stage all-reduce kernel on AMD (deterministic, fixed accumulation order)
     # If not set: auto (enabled when --enable-deterministic-inference is on)
     # Set to 1: force enable (even without --enable-deterministic-inference)

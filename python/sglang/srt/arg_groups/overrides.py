@@ -1284,6 +1284,17 @@ def _deterministic_attention_backend(view: Any) -> dict:
                 "without speculative decoding and with a bf16 KV cache)"
             )
 
+    # dsv4 is covered only in part (SGLANG_DSV4_PARTIAL_DETERMINISTIC), so it stays
+    # out of DETERMINISTIC_ATTENTION_BACKEND_CHOICES and needs the opt-in.
+    dsv4_opt_in = envs.SGLANG_DSV4_PARTIAL_DETERMINISTIC.get()
+    if dsv4_opt_in:
+        decode_choices.append("dsv4")
+        prefill_choices.append("dsv4")
+    dsv4_note = (
+        " (dsv4 is accepted only with SGLANG_DSV4_PARTIAL_DETERMINISTIC=1, "
+        "and then only in part)"
+    )
+
     # A per-phase backend overrides --attention-backend for its phase. Unset (None)
     # means the phase uses --attention-backend, which is checked below.
     for flag, backend, choices, note in (
@@ -1301,6 +1312,8 @@ def _deterministic_attention_backend(view: Any) -> dict:
         ),
     ):
         if backend is not None and backend not in choices:
+            if backend == "dsv4":
+                note = dsv4_note
             raise ValueError(
                 f"Currently only {choices} attention backends are supported for deterministic inference, "
                 f"but {flag} is '{backend}'{note}."
@@ -1328,11 +1341,19 @@ def _deterministic_attention_backend(view: Any) -> dict:
             f"You can explicitly set --attention-backend to one of {DETERMINISTIC_ATTENTION_BACKEND_CHOICES}."
         )
         return {"attention_backend": backend}
+    elif view.attention_backend == "dsv4" and dsv4_opt_in:
+        logger.warning(
+            "Deterministic inference covers the dsv4 attention backend only in part: "
+            "GEMM, reduction and mHC kernels no longer depend on the row count, while "
+            "the dsv4 attention, indexer and compressed-KV kernels are unchanged. "
+            "Outputs are not bitwise reproducible."
+        )
     elif view.attention_backend not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES:
         # User explicitly specified an incompatible attention backend
         raise ValueError(
             f"Currently only {DETERMINISTIC_ATTENTION_BACKEND_CHOICES} attention backends are supported for deterministic inference, "
-            f"but you explicitly specified '{view.attention_backend}'."
+            f"but you explicitly specified '{view.attention_backend}'"
+            f"{dsv4_note if view.attention_backend == 'dsv4' else ''}."
         )
     return {}
 
