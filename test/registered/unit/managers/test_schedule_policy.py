@@ -269,6 +269,30 @@ class TestShortestPrefillFirst(CustomTestCase):
         self.assertEqual(queue[0].rid, "r0")
         self.assertIs(queue[-1], stale)
 
+    def test_long_queue_matches_a_short_join_once(self):
+        queue = [
+            self.make_waiting(i, 1000 + i)
+            for i in range(WAITING_QUEUE_PREFIX_MATCH_MAX + 1)
+        ]
+        # Short enough to rank into the head before its first match.
+        short = self.make_waiting(len(queue), 100, matched=False)
+        queue, matched = self.calc_priority_recording_matches(queue + [short])
+
+        # A second match would find its own first and defer it as a duplicate.
+        self.assertEqual(matched.count(short.rid), 1)
+        self.assertIs(queue[0], short)
+
+    def test_long_queue_takes_its_head_by_rank_not_by_queue_order(self):
+        queue = [
+            self.make_waiting(i, 1000 + i)
+            for i in range(WAITING_QUEUE_PREFIX_MATCH_MAX + 1)
+        ]
+        # Longest first: the order a queue is in need not be its ranks'.
+        _, matched = self.calc_priority_recording_matches(queue[::-1])
+        self.assertEqual(
+            matched, [f"r{i}" for i in range(SHORTEST_PREFILL_MATCH_WINDOW)]
+        )
+
     def test_long_queue_on_a_fast_matching_cache_matches_every_request(self):
         queue = [
             self.make_waiting(i, 1000 + i)
