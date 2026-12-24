@@ -521,7 +521,8 @@ def _scheduler(
 
 
 def test_plain_radix_tree_shares_at_its_own_page_size():
-    assert _scheduler(page_size=256)._mm_shared_cache_page_size() == 256
+    with get_context().override_server_args():
+        assert _scheduler(page_size=256)._mm_shared_cache_page_size() == 256
 
 
 @pytest.mark.parametrize(
@@ -591,7 +592,8 @@ def _queued_salts(scheduler, p):
 def test_queueing_binds_the_shared_namespace():
     p = 16
     reserved = MM_LEGACY_NAMESPACE + "0" * 64
-    before, after = _queued_salts(_scheduler(page_size=p), p)
+    with get_context().override_server_args():
+        before, after = _queued_salts(_scheduler(page_size=p), p)
     assert before["image"] == _legacy_salt(None, "A")
     bound = structured_digest((None, ((p - 1, _identity("A")),))).hex()
     assert after == {
