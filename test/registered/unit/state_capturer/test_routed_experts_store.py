@@ -64,6 +64,31 @@ class TestRouteLayout(CustomTestCase):
             self.assertEqual(rows.dtype, dtype)
             np.testing.assert_array_equal(rows, captured[:, 1:3])
 
+    def test_narrow_of_consecutive_layers_equals_the_indexed_copy(self):
+        rng = np.random.default_rng(0)
+        captured = rng.integers(0, 384, size=(5, 6, 3), dtype=np.int32)
+        for layers in ((0, 1, 2, 3, 4, 5), (2, 3, 4), (5,), (0, 2, 5), (3, 1), ()):
+            layout = RouteLayout(moe_layer_ids=layers, top_k=3, num_logical_experts=384)
+            rows = layout.narrow(captured)
+            expected = captured[:, list(layers)].astype(np.int16)
+            self.assertEqual(rows.dtype, expected.dtype)
+            self.assertEqual(rows.shape, expected.shape)
+            np.testing.assert_array_equal(rows, expected)
+            # The store copies a view before it keeps it; these rows own their data.
+            self.assertIsNone(rows.base)
+            rows[...] = 0
+            self.assertTrue(captured.any())
+            if layers and layers == tuple(range(layers[0], layers[-1] + 1)):
+                # Written to a file as they are, without another copy.
+                self.assertTrue(rows.flags.c_contiguous)
+
+    def test_narrow_refuses_layers_the_capture_lacks(self):
+        captured = np.zeros((2, 3, 1), dtype=np.int32)
+        for layers in ((1, 2, 3), (3,), (0, 4)):
+            layout = RouteLayout(moe_layer_ids=layers, top_k=1, num_logical_experts=8)
+            with self.assertRaises(IndexError):
+                layout.narrow(captured)
+
     def test_narrow_refuses_ids_it_cannot_hold(self):
         layout = RouteLayout(moe_layer_ids=(0,), top_k=1, num_logical_experts=255)
         for bad in (255, -1):

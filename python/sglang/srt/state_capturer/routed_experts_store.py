@@ -36,7 +36,19 @@ class RouteLayout(msgspec.Struct, frozen=True, kw_only=True):
         """Captured ``[n, layers, top_k]`` ids as held ``[n, moe_layers, top_k]``."""
         if captured.ndim != 3 or captured.shape[2] != self.top_k:
             raise ValueError(f"captured {captured.shape} for a top-{self.top_k} gate")
-        rows = captured[:, list(self.moe_layer_ids)]
+        layers = self.moe_layer_ids
+        if (
+            layers
+            and layers == tuple(range(layers[0], layers[-1] + 1))
+            and 0 <= layers[0]
+            and layers[-1] < captured.shape[1]
+        ):
+            # Consecutive layers are a view of the captured rows, so that only the
+            # narrowing below copies them, in the order they are written to a file:
+            # a session's first commit holds every row of its prompt.
+            rows = captured[:, layers[0] : layers[-1] + 1]
+        else:
+            rows = captured[:, list(layers)]
         if rows.size and (rows.min() < 0 or rows.max() >= self.num_logical_experts):
             raise ValueError(f"expert ids outside [0, {self.num_logical_experts})")
         return rows.astype(self.dtype)
