@@ -90,6 +90,14 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+@timed(lambda forward: f"result.wait_copy_done.{forward}")
+def _wait_copy_done(forward: str, copy_done) -> None:
+    """Wait for the outputs of a ``forward`` (decode, prefill or idle) to be on
+    the host. Under overlap scheduling the host reaches this while the device
+    runs the step, so the time is what the host has to spare in it."""
+    copy_done.synchronize()
+
+
 def _get_speculative_output_stride(result: GenerationBatchResult) -> int:
     """Return the padded per-request width in flattened speculative output."""
     stride = result.speculative_output_stride
@@ -428,7 +436,7 @@ class SchedulerBatchResultProcessor:
         if self.is_generation:
             if result.copy_done is not None:
                 with span("result.wait_forward", batch.forward_mode):
-                    result.copy_done.synchronize()
+                    _wait_copy_done("prefill", result.copy_done)
             auxiliary_output_starts = self.snapshot_auxiliary_output_starts(
                 batch, result
             )
@@ -1170,7 +1178,7 @@ class SchedulerBatchResultProcessor:
         result: Union[GenerationBatchResult, EmbeddingBatchResult],
     ):
         if result.copy_done is not None:
-            result.copy_done.synchronize()
+            _wait_copy_done("idle", result.copy_done)
         # An idle (DP attention) forward still returns capture outputs; nothing
         # finalizes them, and HiCache carry would wait for them forever.
         if isinstance(result, GenerationBatchResult):
@@ -1191,7 +1199,7 @@ class SchedulerBatchResultProcessor:
     ):
         if result.copy_done is not None:
             with span("result.wait_forward", batch.forward_mode):
-                result.copy_done.synchronize()
+                _wait_copy_done("decode", result.copy_done)
         still_in_batch_rows = self._rows_still_in_batch(batch)
         auxiliary_output_starts = self.snapshot_auxiliary_output_starts(batch, result)
         auxiliary_output = result.auxiliary_host_output

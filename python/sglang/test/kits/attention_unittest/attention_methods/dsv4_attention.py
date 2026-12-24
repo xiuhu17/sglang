@@ -444,6 +444,10 @@ class MockDSV4ModelRunner:
         self.sliding_window_size = DSV4_SWA_WINDOW
         self.use_mla_backend = True
         self.is_draft_worker = False
+        # This runner runs every layer of the model.
+        self.layer_info = SimpleNamespace(
+            start_layer=0, end_layer=len(compression_ratios)
+        )
         self.spec_algorithm = SpeculativeAlgorithm.NONE
         self._kernel_warmed_up = True
 

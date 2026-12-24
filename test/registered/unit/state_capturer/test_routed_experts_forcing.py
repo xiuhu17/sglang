@@ -1113,9 +1113,9 @@ class TestMappedResponseRows(CustomTestCase):
     def test_file_a_response_maps_is_not_written_again(self):
         """A mapping shows what is later written to its file, and faults past a
         truncation of it: whatever a session does next, a held file is written
-        once, where it is made."""
+        once, where it is made, and then removed."""
         engine = self.engine()
-        cache = engine.capturer.host_cache
+        cache, store = engine.capturer.host_cache, engine.forcing.store
         prompt = list(range(10, 16))
         turn1 = self.request(engine, "s", prompt, force_len=0)
         engine.extend(turn1, 0, 6)
@@ -1123,13 +1123,8 @@ class TestMappedResponseRows(CustomTestCase):
         engine.decode(turn1, 3)
         expected = self.copied_out(engine, turn1).clone()
         self.assertEqual(self.finish(engine, turn1), 0)
-        rows = turn1.indexer_topk
-        (path,) = self.held_files()
-        fd = os.open(path, os.O_RDONLY)
-        self.addCleanup(os.close, fd)
-        # Any write to the file from here on moves its modification time.
-        os.utime(fd, ns=(0, 0))
-        mapped = os.fstat(fd)
+        ((first, _, _),) = self._session_files(engine, "s")
+        mapped = [(self._watched(first), turn1.indexer_topk, expected)]
 
         # The next turn is forced from a part of the file, holds rows of its own
         # at a retract, and commits that part as a file of the session's.
@@ -1141,28 +1136,48 @@ class TestMappedResponseRows(CustomTestCase):
         engine.decode(turn2, 2)
         engine.retract(turn2)
         engine.version = 2
-        engine.extend(turn2, 0, 14)
+        engine.extend(turn2, 0, 16)
+        turn2.output_ids.append(97)
+        engine.decode(turn2, 1)
+        expected = self.copied_out(engine, turn2).clone()
         self.assertEqual(self.finish(engine, turn2), 0)
-        self.assertNotIn(path, [span[0] for span in self._session_files(engine, "s")])
-        # Another session's commit, the session's end, and a weight update's
-        # flush of a cache whose slots are other requests' by then.
-        other = self.request(engine, "t", list(range(40, 52)), force_len=0)
-        engine.extend(other, 0, 12)
-        other.output_ids.append(1)
-        self.assertEqual(self.finish(engine, other), 0)
-        engine.forcing.store.invalidate("s")
+        (part, _, part_rows), (own, _, own_rows) = self._session_files(engine, "s")
+        self.assertEqual((part_rows, own_rows), (5, 12))
+        self.assertNotIn(first, (part, own))
+        mapped.append((self._watched(own), turn2.indexer_topk, expected))
+
+        # A weight update's flush of a cache whose slots are other requests'
+        # by then; and another session's commit evicts the session, whose files
+        # go with it and the request forced from them.
         cache.write_rows(
             torch.arange(64), torch.full((64, 2, 4), 77, dtype=torch.int32)
         )
         cache.on_flush_cache()
         cache.evict_page_cache()
+        # Neither removes a file that a session or a request still holds.
+        self.assertEqual([os.fstat(fd).st_nlink for (fd, _), _, _ in mapped], [1, 1])
+        store.max_tokens = 12
+        other = self.request(engine, "t", list(range(40, 52)), force_len=0)
+        engine.extend(other, 0, 12)
+        other.output_ids.append(1)
+        self.assertEqual(self.finish(engine, other), 0)
+        self.assertEqual(list(store._entries), ["t"])
+        del turn2
+        gc.collect()
 
-        now = os.fstat(fd)
-        self.assertEqual(
-            (now.st_size, now.st_mtime_ns), (mapped.st_size, mapped.st_mtime_ns)
-        )
-        self.assertEqual(os.pread(fd, now.st_size, 0), expected.numpy().tobytes())
-        self.assert_sent_as(rows, expected)
+        for (fd, size), rows, expected in mapped:
+            now = os.fstat(fd)
+            self.assertEqual((now.st_nlink, now.st_size, now.st_mtime_ns), (0, size, 0))
+            self.assertEqual(os.pread(fd, size, 0), expected.numpy().tobytes())
+            self.assert_sent_as(rows, expected)
+
+    def _watched(self, path):
+        """``path`` open, and its size: any write to the file from here on
+        moves its modification time off zero."""
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        os.utime(fd, ns=(0, 0))
+        return fd, os.fstat(fd).st_size
 
     @staticmethod
     def _session_files(engine, key):
