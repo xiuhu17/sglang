@@ -30,6 +30,7 @@ from sglang.srt.state_capturer.routed_experts_forcing import (
     REFUSED_ROUTES_MISSING,
     RoutedExpertsForcing,
     _forced_routing_weights,
+    _warn_fused_forced_routing_uncovered,
     admit_forcing_request,
     apply_forced_routing,
     forcing_forward,
@@ -931,6 +932,37 @@ class TestForcedRouting(CustomTestCase):
                 routed_scaling_factor=None,
                 apply_routed_scaling_factor_on_output=False,
             )
+
+    def test_fused_request_the_kernel_does_not_cover_warns_once(self):
+        """A run that asked for the one-launch kernel must show in its log
+        that a gate fell back, or its numbers would read as the kernel's."""
+        torch.manual_seed(2)
+        logits = torch.randn(4, 16)
+        weights, ids = fused_topk_torch_native(
+            hidden_states=logits, gating_output=logits, topk=4, renormalize=True
+        )
+        kwargs = dict(
+            topk_ids=ids.int(),
+            topk_weights=weights,
+            router_logits=logits,
+            forced_ids=ids.int().flip(0).contiguous(),
+            mask=torch.ones(4, dtype=torch.bool),
+            scoring_func="softmax",
+            renormalize=True,
+            routed_scaling_factor=None,
+            apply_routed_scaling_factor_on_output=False,
+        )
+        _warn_fused_forced_routing_uncovered.cache_clear()
+        eager = apply_forced_routing(**kwargs, fused=False)
+        with self.assertLogs(apply_forced_routing.__module__, "WARNING") as logs:
+            first = apply_forced_routing(**kwargs, fused=True)
+            second = apply_forced_routing(**kwargs, fused=True)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("SGLANG_OPT_FUSED_FORCED_ROUTING", logs.output[0])
+        self.assertIn("softmax on cpu", logs.output[0])
+        for got in (first, second):
+            self.assertTrue(torch.equal(got[0], eager[0]))
+            self.assertTrue(torch.equal(got[1], eager[1]))
 
     def test_gate_mirror_problem_refuses_unmirrored_weights(self):
         def problem(**overrides):

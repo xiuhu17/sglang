@@ -16,6 +16,7 @@ the capture cache; it broadcasts a forward's rows to the other attention-TP rank
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 from typing import TYPE_CHECKING, Iterator, Optional, Sequence
 
@@ -614,6 +615,17 @@ def _forced_routing_weights(
     return weights
 
 
+@functools.lru_cache(maxsize=None)
+def _warn_fused_forced_routing_uncovered(gate: str) -> None:
+    """Once per kind of gate output, so a run that asked for the kernel shows
+    in its log which gates it did not serve."""
+    logger.warning(
+        "SGLANG_OPT_FUSED_FORCED_ROUTING does not cover this gate output; "
+        "the eager path forces its rows: %s",
+        gate,
+    )
+
+
 def apply_forced_routing(
     *,
     topk_ids: torch.Tensor,
@@ -659,6 +671,14 @@ def apply_forced_routing(
                 routed_scaling_factor=routed_scaling_factor,
                 apply_routed_scaling_factor_on_output=apply_routed_scaling_factor_on_output,
             )
+        _warn_fused_forced_routing_uncovered(
+            f"{scoring_func} on {topk_ids.device.type}, "
+            f"ids {topk_ids.dtype} {tuple(topk_ids.shape[1:])}, "
+            f"weights {topk_weights.dtype} {tuple(topk_weights.shape[1:])}, "
+            f"logits {router_logits.dtype} {tuple(router_logits.shape[1:])}, "
+            f"forced ids {forced_ids.dtype} {tuple(forced_ids.shape[1:])}, "
+            f"mask {mask.dtype}"
+        )
     num_routed = forced_ids.shape[1]
     routed_ids, routed_weights = topk_ids[:, :num_routed], topk_weights[:, :num_routed]
     forced = forced_ids.to(routed_ids.dtype)
