@@ -84,13 +84,20 @@ class _CPUController:
         self.ack_load_queue = []
         self.ack_write_queue = []
 
-    def write(self, device_indices, node_id, extra_pools, flush=True):
+    def write(
+        self, device_indices, node_id, extra_pools, flush=True, on_allocated=None
+    ):
+        host_indices = self.mem_pool_host.alloc(len(device_indices))
+        if host_indices is not None and on_allocated is not None:
+            on_allocated(host_indices)
         self.ack_write_queue.append(HiCacheAck(_Event(), _Event(), [node_id]))
-        return self.mem_pool_host.alloc(len(device_indices))
+        return host_indices
 
-    def load(self, host_indices, node_id, extra_pools):
+    def load(self, host_indices, node_id, extra_pools, on_allocated=None):
         indices = self.allocator.alloc(len(host_indices))
         if indices is not None:
+            if on_allocated is not None:
+                on_allocated(indices)
             self.load_queue.append(node_id)
         return indices
 
