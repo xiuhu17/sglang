@@ -1154,6 +1154,8 @@ class TestMappedResponseRows(CustomTestCase):
         )
         cache.on_flush_cache()
         cache.evict_page_cache()
+        # Neither removes a file that a session or a request still holds.
+        self.assertEqual([os.fstat(fd).st_nlink for (fd, _), _, _ in mapped], [1, 1])
         store.max_tokens = 12
         other = self.request(engine, "t", list(range(40, 52)), force_len=0)
         engine.extend(other, 0, 12)
