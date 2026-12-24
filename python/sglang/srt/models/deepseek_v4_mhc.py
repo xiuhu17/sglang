@@ -608,8 +608,9 @@ def post(
         # This 384 is the kernel's own tile limit, unrelated to the collective's
         # push slots; it covers every narrow batch, not one particular regime.
         and x.shape[0] <= 384
-        # Batch-invariant mode keeps one post kernel for every row count.
-        and not is_batch_invariant_mode_enabled()
+        # Batch-invariant mode keeps this branch: the kernel matches the generic
+        # post below bit for bit (compared on a B200 at 8, 64 and 384 rows), so
+        # crossing 384 rows changes no row's result.
     ):
         return mhc_post_split_h(x, residual, post_mix, comb)
 

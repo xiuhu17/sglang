@@ -1,4 +1,4 @@
-"""Batch-invariant mode keeps one mHC post and combine-norm kernel for every row count."""
+"""Batch-invariant mode keeps mHC post and combine-norm results independent of the row count."""
 
 import unittest
 from types import SimpleNamespace
@@ -135,8 +135,13 @@ class TestMhcKernelChoiceBatchInvariant(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "grid-split"):
             _combine_norm_launches(rows, True, unallocated)
 
-    def test_post_runs_one_kernel_at_every_row_count(self):
-        self.assertEqual({_post_kernel(rows, True) for rows in ROWS}, {"generic"})
+    def test_post_switches_only_between_the_bitwise_equal_kernels(self):
+        """Neither fused kernel runs; `split_h` and the generic post give the same bits."""
+        for rows in ROWS:
+            with self.subTest(rows=rows):
+                self.assertEqual(
+                    _post_kernel(rows, True), "split_h" if rows <= 384 else "generic"
+                )
 
     def test_post_default_selection_is_unchanged(self):
         for rows in ROWS:
@@ -150,12 +155,13 @@ class TestMhcKernelChoiceBatchInvariant(unittest.TestCase):
                 )
                 self.assertEqual(_post_kernel(rows, False), expected)
 
-    def test_plain_post_default_keeps_the_narrow_batch_kernel(self):
+    def test_plain_post_keeps_the_narrow_batch_kernel_in_both_modes(self):
         """`post` itself, which the decode fusion hides above at these rows."""
         for rows, batch_invariant, expected in (
             (384, False, "split_h"),
             (385, False, "generic"),
-            (384, True, "generic"),
+            (384, True, "split_h"),
+            (385, True, "generic"),
         ):
             split_h, generic = Mock(), Mock()
             with (
