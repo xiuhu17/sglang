@@ -5415,6 +5415,26 @@ class DeepseekV4ForCausalLM(
         for i, layer in enumerate(layers):
             if getattr(layer, "engram", None) is not None:
                 layer.engram.embed.finish_load(label=f"layer {i}")
+        self._log_weight_precision()
+
+    def _log_weight_precision(self) -> None:
+        """Log, after every load and weight update, the quant method and weight
+        dtype of each kind of quantizable module (layer indices folded)."""
+        kinds: dict[str, int] = {}
+        for name, module in self.named_modules():
+            method = getattr(module, "quant_method", None)
+            weight = getattr(module, "weight", getattr(module, "w13_weight", None))
+            if method is None or not isinstance(weight, torch.Tensor):
+                continue
+            kind = re.sub(r"\.\d+\.", ".*.", name)
+            dtype = str(weight.dtype).removeprefix("torch.")
+            key = f"{kind}={type(method).__name__}/{dtype}"
+            kinds[key] = kinds.get(key, 0) + 1
+        log_info_on_rank0(
+            logger,
+            "DSV4 weight precision: "
+            + ", ".join(f"{key} x{count}" for key, count in sorted(kinds.items())),
+        )
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.moe.mega_moe import (
