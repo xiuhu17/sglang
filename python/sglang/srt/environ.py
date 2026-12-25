@@ -2102,6 +2102,12 @@ class Envs:
     # a multiple of the 128-row window. 2560 covers the rows the last layer's window
     # reaches back to through the 20 late layers (128 + 19 * 127 = 2541).
     SGLANG_DSV4_DECODER_REPLAY_TAIL_ROWS = EnvInt(128)
+    # Decoder SWA bounded replay: reuse a matched prefix up to its end, as without
+    # bounded replay, instead of re-prefilling a whole tail. Measurement switch for
+    # pure serving: the late-layer window rows read from the cache are complete only
+    # with a tail of at least the late layers' reach (2541 rows), for a request that
+    # extends the prompt that wrote them and scores no row before that prompt's last.
+    SGLANG_DSV4_DECODER_REPLAY_SKIP_TAIL_REPREFILL = EnvBool(False)
     # Decoder SWA bounded replay: eager prefill steps with up to this many tail rows
     # run the tail layers from CUDA graphs (buckets of 128 rows); 0 keeps them eager.
     # Counted at a 128-row tail: a longer tail scales it, up to one prefill chunk.

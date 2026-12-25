@@ -2525,6 +2525,27 @@ class TestUnifiedRadixCacheDecoderSwaBoundedReplayHoldBack(
                 )
                 self.assertEqual(self._matched_len(cache, prompt), matched)
 
+    def test_match_reaches_the_cached_end_when_tail_reprefill_is_skipped(self):
+        cfg = CacheConfig(
+            components=(ComponentType.FULL, ComponentType.SWA),
+            sliding_window_size=128,
+            decoder_swa_bounded_replay=True,
+        )
+        skip_tail_reprefill = envs.SGLANG_DSV4_DECODER_REPLAY_SKIP_TAIL_REPREFILL
+        for skip, matched in ((False, 260 - 128), (True, 200)):
+            with self.subTest(skip=skip), skip_tail_reprefill.override(skip):
+                cache, allocator, _ = build_fixture(cfg)
+                cached = list(range(1, 201))
+                value = allocator.alloc(len(cached))
+                self.assertIsNotNone(value)
+                cache.insert(
+                    InsertParams(
+                        key=RadixKey(array("q", cached)), value=value[: len(cached)]
+                    )
+                )
+                prompt = cached + list(range(1001, 1061))
+                self.assertEqual(self._matched_len(cache, prompt), matched)
+
 
 if __name__ == "__main__":
     unittest.main()

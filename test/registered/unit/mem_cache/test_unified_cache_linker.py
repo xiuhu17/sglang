@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, call, patch
 import pytest
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.schedule_batch import Req, ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
@@ -2113,6 +2114,45 @@ def test_cache_without_swa_needs_no_reprefill():
     cache.components = {}
     index_slots(cache, cache.components)
     assert cache.window_reprefill_tail_tokens() == 0
+
+
+@pytest.mark.parametrize("unified_kv", [False, True])
+@pytest.mark.parametrize("has_swa_host_pool", [False, True])
+@pytest.mark.parametrize("tail_rows", [128, 2560])
+def test_skipping_tail_reprefill_matches_as_without_bounded_replay(
+    monkeypatch, unified_kv, has_swa_host_pool, tail_rows
+):
+    from sglang.srt.layers.attention.dsv4 import unified_kv_gate
+
+    monkeypatch.setattr(unified_kv_gate, "is_unified_kv_triton", lambda: unified_kv)
+    component = SWAComponent.__new__(SWAComponent)
+    component.sliding_window_size = 128
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.components = {ComponentType.SWA: component}
+    index_slots(cache, cache.components)
+    cache.tree_core = SimpleNamespace(has_swa_host_pool=has_swa_host_pool)
+
+    def reprefill_tail(*, bounded_replay, lends_record=False):
+        cache.decoder_swa_bounded_replay = bounded_replay
+        cache.session = SimpleNamespace(will_lend_record=lambda req: lends_record)
+        return cache.window_reprefill_tail_tokens()
+
+    skip_tail_reprefill = envs.SGLANG_DSV4_DECODER_REPLAY_SKIP_TAIL_REPREFILL
+    monkeypatch.delenv(skip_tail_reprefill.name, raising=False)
+    without_replay = 128 if unified_kv and not has_swa_host_pool else 0
+    with envs.SGLANG_DSV4_DECODER_REPLAY_TAIL_ROWS.override(tail_rows):
+        # Unset and off hold a whole tail back, as before the switch.
+        assert reprefill_tail(bounded_replay=True) == tail_rows
+        for skip in (False, True):
+            with skip_tail_reprefill.override(skip):
+                assert reprefill_tail(bounded_replay=False) == without_replay
+                assert (
+                    reprefill_tail(bounded_replay=True, lends_record=True)
+                    == without_replay
+                )
+                assert reprefill_tail(bounded_replay=True) == (
+                    without_replay if skip else tail_rows
+                )
 
 
 @pytest.mark.parametrize("swa_stored", [True, False])

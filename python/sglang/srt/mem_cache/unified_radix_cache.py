@@ -4669,7 +4669,8 @@ class UnifiedRadixCache(BasePrefixCache):
         host pool restores exact contents instead. Decoder SWA bounded replay
         writes late-layer window KV only for an extend's tail rows, so a matched
         prefix may lack it and the extend must hold a whole tail; a streaming turn
-        borrowing its own record has it.
+        borrowing its own record has it, and a measurement run that sets
+        SGLANG_DSV4_DECODER_REPLAY_SKIP_TAIL_REPREFILL assumes every prefix does.
         """
         from sglang.srt.layers.attention.dsv4.unified_kv_gate import (
             is_unified_kv_triton,
@@ -4684,7 +4685,11 @@ class UnifiedRadixCache(BasePrefixCache):
         )
         if not window:
             return 0
-        if self.decoder_swa_bounded_replay and not self.session.will_lend_record(req):
+        if (
+            self.decoder_swa_bounded_replay
+            and not self.session.will_lend_record(req)
+            and not envs.SGLANG_DSV4_DECODER_REPLAY_SKIP_TAIL_REPREFILL.get()
+        ):
             return max(window, envs.SGLANG_DSV4_DECODER_REPLAY_TAIL_ROWS.get())
         if not is_unified_kv_triton():
             return 0
