@@ -769,14 +769,20 @@ class TestIndexerTopkHold(unittest.TestCase):
 
     def background_cache(self, name="bg", cls=mod.NvmeMmapHostCache, **kwargs):
         """A cache with ``BACKGROUND_EVICT_ENV`` set, of blocks of a page; of
-        sixteen blocks, and with no eviction but the test's, unless told."""
+        sixteen blocks, and with no eviction but the test's, unless told. Its
+        rounds drop the cold blocks, as with pages of 4 KiB, or the file, as
+        with larger ones, whatever the pages of the host."""
         patcher = patch.object(mod, "_EVICT_BLOCK_BYTES", mmap.PAGESIZE)
         patcher.start()
         self.addCleanup(patcher.stop)
         kwargs.setdefault("evict_interval_bytes", 0)
         num_slots = kwargs.pop("num_slots", 16 * mmap.PAGESIZE // MODEL_ROW)
         env = {mod.BACKGROUND_EVICT_ENV: "1", **kwargs.pop("env", {})}
-        with patch.dict(os.environ, env):
+        range_page = 0 if kwargs.pop("drops_file", False) else mmap.PAGESIZE
+        with (
+            patch.dict(os.environ, env),
+            patch.object(mod, "_RANGE_DROP_PAGE_BYTES", range_page),
+        ):
             cache = cls(
                 num_slots,
                 MODEL_LAYERS,
@@ -1067,6 +1073,81 @@ class TestIndexerTopkHold(unittest.TestCase):
             ],
         )
 
+    def test_the_page_size_picks_what_a_round_drops(self):
+        self.assertEqual(mod._RANGE_DROP_PAGE_BYTES, 4096)
+        blocks = r"and drops the blocks of \d+ bytes untouched for two rounds$"
+        file = (
+            r"and drops the file, of pages of %d bytes, in a round with a block "
+            r"of \d+ bytes untouched for two rounds$"
+        )
+        for page, drops_file, logged in (
+            (4096, False, blocks),
+            (16384, True, file % 16384),
+            (65536, True, file % 65536),
+        ):
+            with (
+                self.subTest(page=page),
+                patch.dict(os.environ, {mod.BACKGROUND_EVICT_ENV: "1"}),
+                patch.object(mod.mmap, "PAGESIZE", page),
+                self.assertLogs(mod.logger, "INFO") as logs,
+            ):
+                cache = mod.NvmeMmapHostCache(
+                    64, LAYERS, WIDTH, f"page{page}", cache_dir=self.tmp.name
+                )
+                self.addCleanup(cache.destroy)
+            self.assertEqual(cache._drops_file, drops_file)
+            self.assertRegex(logs.output[-1], r"flushes in a thread, on Linux \S+, ")
+            self.assertRegex(logs.output[-1], logged)
+
+    def test_background_eviction_drops_the_file_where_pages_are_larger(self):
+        cache = self.background_cache(drops_file=True)
+        self.assertTrue(cache._drops_file)
+        calls = self.record_calls(cache)
+        page = mmap.PAGESIZE
+
+        def round_of_calls():
+            del calls[:]
+            cache.evict_page_cache()
+            cache._evictor.join()
+            return list(calls)
+
+        def dropped(*ranges):
+            """The scheduler unmaps the ranges of cold blocks, and the thread
+            flushes the file; with a range to drop, it frees the file in one
+            call."""
+            calls = [
+                ("madvise", "bg", True, first * page, count * page)
+                for first, count in ranges
+            ]
+            calls.append(("fdatasync", "bg", False))
+            if ranges:
+                whole = (0, cache._nbytes, os.POSIX_FADV_DONTNEED)
+                calls.append(("posix_fadvise", "bg", False, *whole))
+            return calls
+
+        cache.write_rows(torch.tensor([self.slot_in(3)]), self.rows_of(1, 3))
+        self.assertEqual(round_of_calls(), dropped())
+        cache.write_rows(
+            torch.tensor([self.slot_in(5), self.slot_in(6), self.slot_in(9)]),
+            self.rows_of(3, 5),
+        )
+        self.assertEqual(round_of_calls(), dropped())
+        cache.read_rows(torch.tensor([self.slot_in(12)]))
+        self.assertEqual(round_of_calls(), dropped((3, 1)))
+        # Two ranges of cold blocks, and one call for the file.
+        self.assertEqual(round_of_calls(), dropped((5, 2), (9, 1)))
+        self.assertEqual(round_of_calls(), dropped((12, 1)))
+        self.assertEqual(round_of_calls(), dropped())
+        # The rounds are those of a cache that drops the blocks.
+        self.assertFalse(cache._block_round.any())
+        self.assertEqual(
+            (cache._round, cache._cold_ranges, cache._cold_bytes), (7, 4, 5 * page)
+        )
+        self.assertEqual(cache._op_calls["evict_thread"], 5)
+        # The rows are the file's whatever was dropped.
+        slots = torch.tensor([self.slot_in(block) for block in (3, 5, 6, 9, 12)])
+        self.assertEqual(cache.read_rows(slots)[:, 0, 0].tolist(), [3, 5, 5, 5, 0])
+
     def test_background_eviction_logs_its_rounds(self):
         with self.assertLogs(mod.logger, "INFO") as logs:
             cache = self.background_cache()
@@ -1197,7 +1278,13 @@ class TestIndexerTopkHold(unittest.TestCase):
         os.close(fd)
 
     def test_a_failed_flush_of_an_eviction_is_raised_in_the_scheduler(self):
-        cache = self.background_cache(cls=_AllColdHostCache)
+        self.check_a_failed_flush(self.background_cache(cls=_AllColdHostCache))
+
+    def test_a_failed_flush_leaves_the_file_its_pages(self):
+        cache = self.background_cache(cls=_AllColdHostCache, drops_file=True)
+        self.check_a_failed_flush(cache)
+
+    def check_a_failed_flush(self, cache):
         error = OSError(5, "the flush failed")
         slots = torch.tensor([self.slot_in(1)])
         cache.write_rows(slots, self.rows_of(1, 1))
@@ -1342,14 +1429,22 @@ class TestIndexerTopkHold(unittest.TestCase):
         ]
 
     def test_random_operations_with_background_eviction(self):
-        for seed in range(4):
+        self.check_random_operations_with_background_eviction(range(4))
+
+    def test_random_operations_with_an_eviction_of_the_file(self):
+        self.check_random_operations_with_background_eviction(
+            range(4, 6), drops_file=True
+        )
+
+    def check_random_operations_with_background_eviction(self, seeds, **kwargs):
+        for seed in seeds:
             with self.subTest(seed=seed):
                 off = [
                     self.model_cache(f"off{run_io}{seed}", **{mod.RUN_IO_ENV: run_io})
                     for run_io in "01"
                 ]
                 caches = self.background_model_caches(
-                    seed, evict_interval_bytes=off[0]._evict_interval_bytes
+                    seed, evict_interval_bytes=off[0]._evict_interval_bytes, **kwargs
                 )
                 self.assertEqual(
                     [cache._run_io for cache in off + caches],
@@ -1364,6 +1459,12 @@ class TestIndexerTopkHold(unittest.TestCase):
                         self.assertGreater(cache._cold_ranges, 5)
 
     def test_rows_are_the_same_while_an_eviction_runs(self):
+        self.check_rows_while_an_eviction_runs()
+
+    def test_rows_are_the_same_while_an_eviction_of_the_file_runs(self):
+        self.check_rows_while_an_eviction_runs(drops_file=True)
+
+    def check_rows_while_an_eviction_runs(self, **kwargs):
         real = os.fdatasync
 
         def fdatasync(fd):
@@ -1377,7 +1478,7 @@ class TestIndexerTopkHold(unittest.TestCase):
             caches = [
                 cache
                 for cache in self.background_model_caches(
-                    "busy", evict_interval_bytes=MODEL_ROW
+                    "busy", evict_interval_bytes=MODEL_ROW, **kwargs
                 )
                 if isinstance(cache, _AllColdHostCache)
             ]

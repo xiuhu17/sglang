@@ -87,6 +87,11 @@ CHECK_GROUP_DECODE_ENV = "SGLANG_INDEXER_CHECK_GROUP_DECODE_CONVERSION"
 BACKGROUND_EVICT_ENV = "SGLANG_INDEXER_NVME_BACKGROUND_EVICT"
 # A multiple of the page size.
 _EVICT_BLOCK_BYTES = 2 * 1024 * 1024
+# The page size at which the thread drops the cold blocks, range by range. At
+# any other, a round with a cold block drops the file in one call, as the
+# eviction without the switch does: a call for a part of a file can leave the
+# pages of a folio that reaches past the part.
+_RANGE_DROP_PAGE_BYTES = 4096
 # How long ``destroy`` waits for the thread.
 _EVICT_JOIN_SECS = 30
 _EVICTOR_OPS = ("evict_thread", "evict_wait")
@@ -350,6 +355,7 @@ class NvmeMmapHostCache(BaseHostCache):
             self._round = 1
             self._cold_ranges = 0
             self._cold_bytes = 0
+            self._drops_file = mmap.PAGESIZE != _RANGE_DROP_PAGE_BYTES
 
         self_ref = weakref.ref(self)
         atexit.register(lambda: (obj := self_ref()) is not None and obj.destroy())
@@ -376,7 +382,17 @@ class NvmeMmapHostCache(BaseHostCache):
                 "mapping of their file",
                 self.name,
             )
-        if self._background_evict:
+        if self._background_evict and self._drops_file:
+            logger.info(
+                "NvmeMmapHostCache[%s] flushes in a thread, on Linux %s, and "
+                "drops the file, of pages of %d bytes, in a round with a block "
+                "of %d bytes untouched for two rounds",
+                self.name,
+                os.uname().release,
+                mmap.PAGESIZE,
+                _EVICT_BLOCK_BYTES,
+            )
+        elif self._background_evict:
             logger.info(
                 "NvmeMmapHostCache[%s] flushes in a thread, on Linux %s, and "
                 "drops the blocks of %d bytes untouched for two rounds",
@@ -703,9 +719,11 @@ class NvmeMmapHostCache(BaseHostCache):
         # as when the scheduler evicts.
         for offset, length in ranges:
             self._mm.madvise(mmap.MADV_DONTNEED, offset, length)
+        # What the thread frees: the cold blocks, or the file they are in.
+        drops = [(0, self._nbytes)] if ranges and self._drops_file else ranges
         evictor = threading.Thread(
             target=self._flush_and_drop,
-            args=(self._fd, ranges),
+            args=(self._fd, drops),
             name=f"{self.name}-evictor",
             daemon=True,
         )
