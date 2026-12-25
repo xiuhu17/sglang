@@ -122,6 +122,7 @@ from sglang.srt.layers.cp.utils import (
 )
 from sglang.srt.layers.dp_attention import (
     get_local_dp_buffer_len,
+    is_dp_attention_enabled,
     set_local_dp_buffer_len,
 )
 from sglang.srt.mem_cache.deepseek_v4_compress_state import KVAndScore
@@ -1382,6 +1383,7 @@ class DeepseekV4AttnBackend(
         self._indexer_capturer_slots: Dict[int, int] = {
             int(lid): idx for idx, lid in enumerate(index_source_layers)
         }
+        self._rank0_selection = self._resolve_rank0_selection(model_runner)
         head_dim = model_runner.model_config.head_dim
         assert head_dim == 512, (
             "DSV4 MQA head_dim = qk_nope_head_dim(448) + qk_rope_head_dim(64) = 512"
@@ -4153,6 +4155,8 @@ class DeepseekV4AttnBackend(
                 self.decode_candidates.consume_decode(inputs, published)
             else:
                 self.full_topk_indexer.topk_decode(inputs)
+            if self._rank0_selection:
+                self._attend_rank0_selection(inputs.out_page_indices)
             self._capture_low_ratio_decode_topk(layer.layer_id, inputs)
         else:
             inputs = self._make_low_ratio_prefill_indexer_inputs(
@@ -4167,6 +4171,8 @@ class DeepseekV4AttnBackend(
             )
             if not self._force_low_ratio_prefill_topk(layer, inputs):
                 self._select_low_ratio_prefill_topk(layer, inputs)
+            if self._rank0_selection:
+                self._attend_rank0_prefill_selection(inputs, inputs.x.shape[0])
             self._capture_low_ratio_prefill_topk(
                 layer.layer_id, inputs.out_raw_indices[: inputs.x.shape[0]]
             )
@@ -4254,6 +4260,8 @@ class DeepseekV4AttnBackend(
             layer, x, q_lora, pos, forward_batch
         )
         self._force_prefill_graph_topk(inputs, *held)
+        if self._rank0_selection:
+            self._attend_rank0_prefill_selection(inputs, real)
         self._capture_low_ratio_prefill_topk(
             layer.layer_id, inputs.out_raw_indices[:real]
         )
@@ -4312,9 +4320,84 @@ class DeepseekV4AttnBackend(
         self.prefill_candidates.consume_prefill_captured(
             inputs, self.forward_metadata.candidate_metadata
         )
+        if self._rank0_selection:
+            self._attend_rank0_prefill_selection(inputs, projected_q.shape[0])
         self._capture_low_ratio_prefill_topk(
             layer.layer_id, inputs.out_raw_indices[: projected_q.shape[0]]
         )
+
+    # SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION as __init__ read it.
+    _rank0_selection = False
+
+    @staticmethod
+    def _resolve_rank0_selection(model_runner) -> bool:
+        """SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION, read once: whether every
+        attention-TP rank attends rank 0's index top-k instead of its own. A
+        diagnostic of what the ranks' own selections cost a forced replay, which
+        hands every rank the one rank 0 captured; run under attention TP alone."""
+        if not envs.SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION.get():
+            return False
+        parallel = get_parallel()
+        for bad, why in (
+            (parallel.attn_cp_size != 1, "context parallelism"),
+            (
+                is_dp_attention_enabled() or parallel.attn_dp_size != 1,
+                "DP attention",
+            ),
+            (model_runner.is_draft_worker, "a draft runner"),
+        ):
+            if bad:
+                raise RuntimeError(
+                    f"SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION does not support {why}"
+                )
+        if parallel.attn_tp_size == 1:
+            return False
+        parallel.attn_tp_group.require_pynccl_comm(
+            "SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION"
+        )
+        logger.info(
+            "SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION: every attention-TP rank "
+            "attends rank 0's index top-k (diagnostic)."
+        )
+        return True
+
+    def _attend_rank0_prefill_selection(self, inputs, rows: int) -> None:
+        self._attend_rank0_selection(
+            inputs.out_raw_indices[:rows],
+            None if inputs.out_page_indices is None else inputs.out_page_indices[:rows],
+        )
+
+    @staticmethod
+    def _attend_rank0_selection(*selections: Optional[torch.Tensor]) -> None:
+        """Rank 0's index top-k into every attention-TP rank's buffers, in place:
+        the other ranks zero theirs and the group sums. After the layer selects
+        and forcing, before capture and the attention read it. Every rank holds
+        the same buffers here, so all of them reach each all-reduce."""
+        if torch.compiler.is_compiling():
+            # A raw PyNccl call is untraceable (see GroupCoordinator.all_reduce).
+            raise RuntimeError(
+                "SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION does not support torch.compile"
+            )
+        parallel = get_parallel()
+        comm = parallel.attn_tp_group.require_pynccl_comm(
+            "SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION"
+        )
+        # The communicator is off outside graph capture, where all_reduce returns
+        # without reducing: the eager prefill and the prefill graph's breaks.
+        with comm.change_state(enable=True):
+            assert not comm.disabled
+            for selection in selections:
+                if selection is None or not selection.numel():
+                    continue
+                if selection.dtype != torch.int32 or not selection.is_contiguous():
+                    raise RuntimeError(
+                        "SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION needs contiguous "
+                        f"int32 selections, got {selection.dtype} "
+                        f"(contiguous: {selection.is_contiguous()})"
+                    )
+                if parallel.attn_tp_rank != 0:
+                    selection.zero_()
+                comm.all_reduce(selection)
 
     def _capture_low_ratio_prefill_topk(
         self, layer_id: int, raw_indices: torch.Tensor
@@ -4497,6 +4580,8 @@ class DeepseekV4AttnBackend(
             self.full_topk_indexer.topk_prefill(inputs)
         if (held := self._graph_forced_index_topk(layer)) is not None:
             self._force_prefill_graph_topk(inputs, *held)
+        if self._rank0_selection:
+            self._attend_rank0_prefill_selection(inputs, real)
         self._capture_low_ratio_prefill_topk(
             layer.layer_id, inputs.out_raw_indices[:real]
         )

@@ -2174,6 +2174,10 @@ class Envs:
     # bf16 logits vary with the tile's row count, so picks near the selection
     # floor can differ there.
     SGLANG_OPT_DSV4_INDEXER_TP_SHARD = EnvBool(False)
+    # Diagnostic only: every attention-TP rank attends rank 0's index top-k
+    # instead of its own (one all-reduce per index layer). Measures what the
+    # ranks' own selections cost a forced replay, which hands them rank 0's.
+    SGLANG_DIAG_DSV4_INDEXER_RANK0_SELECTION = EnvBool(False)
     SGLANG_OPT_DSV4_NONPAGED_INDEXER = EnvBool(True)
     # Per-rank local query rows (after DP-attention sharding when enabled),
     # not request ISL.
