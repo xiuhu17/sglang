@@ -313,6 +313,17 @@ def wo_a_fp8_gemm_enabled(quant_config: Optional[QuantizationConfig]) -> bool:
 
 _NPU_BF16_WO_A_GEMM = _is_npu and envs.SGLANG_OPT_NPU_BF16_WO_A_GEMM.get()
 _HC_PRENORM_DEEPGEMM_MIN_TOKENS = 1024
+# One row count per Triton specialization of the fused mix-stats kernels: the row
+# tile is 8 / 16 / 32 at <= 8 / <= 2048 / more rows, and Triton keys the row count
+# itself as "== 1", "multiple of 16" or "other".
+_HC_MIX_STATS_PREWARM_ROWS = (
+    1,  # tile 8, == 1
+    4,  # tile 8, other
+    16,  # tile 16, multiple of 16
+    17,  # tile 16, other
+    2049,  # tile 32, other
+    2064,  # tile 32, multiple of 16
+)
 
 DEEPSEEK_V4_STACKED_PARAMS_MAPPING: List[Tuple[str, str, int]] = [
     ("gate_up_proj", "gate_proj", 0),
@@ -4845,6 +4856,21 @@ def _v41_vision_a2a_supported() -> bool:
     return backend.is_none() or (_is_cuda and backend.is_megamoe())
 
 
+def _prewarm_hc_mix_stats(hcs: List[mhc.HcSubLayer]) -> None:
+    """Send zeros through the serving dispatch of every hyper-connection, once per
+    row-count class, so its Triton specializations compile at load rather than under
+    the first batch of that class (tens of seconds for the reduce kernel)."""
+    if not hcs:
+        return
+    cfg, device = hcs[0].cfg, hcs[0].fn.device
+    for rows in _HC_MIX_STATS_PREWARM_ROWS:
+        residual = torch.zeros(
+            (rows, cfg.mult, cfg.hidden), dtype=torch.bfloat16, device=device
+        )
+        for hc in hcs:
+            mhc.mix_stats(hc, residual)
+
+
 class DeepseekV4ForCausalLM(
     nn.Module, LanguageModelInputPreparation, CPBoundedTailLogits
 ):
@@ -5520,7 +5546,7 @@ class DeepseekV4ForCausalLM(
         if self._mhc_prewarmed_at_load:
             return
         self._mhc_prewarmed_at_load = True
-        if _is_npu or _is_xpu or not envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get():
+        if _is_npu or _is_xpu:
             return
         layer = next(
             (m for m in self.model.layers if isinstance(m, DeepseekV4DecoderLayer)),
@@ -5529,10 +5555,38 @@ class DeepseekV4ForCausalLM(
         # a weight-update model replica (miles p2p) loads into meta params, where no kernel can run
         if layer is None or layer.hc_attn_fn.device.type == "meta":
             return
-
-        from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
+        tilelang_pre = envs.SGLANG_OPT_USE_TILELANG_MHC_PRE.get()
+        # Serving predicts the mix through these whatever the TileLang switch says.
+        hcs = [
+            hc
+            for m in self.model.layers
+            if isinstance(m, DeepseekV4DecoderLayer) and m.attn_hc is not None
+            for hc in (m.attn_hc, m.ffn_hc)
+            if hc.fn.is_cuda
+        ]
+        if not tilelang_pre and not hcs:
+            return
 
         tic = time.perf_counter()
+        if tilelang_pre:
+            self._prewarm_tilelang_mhc(layer)
+        _prewarm_hc_mix_stats(hcs)
+        torch.cuda.synchronize()
+        compile_secs = time.perf_counter() - tic
+        # Runs before init_memory_pool(); don't let transients skew pool sizing.
+        torch.cuda.empty_cache()
+        get_parallel().tp_group.barrier()
+        logger.info(
+            "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
+            compile_secs,
+            time.perf_counter() - tic - compile_secs,
+        )
+
+    @staticmethod
+    def _prewarm_tilelang_mhc(layer: DeepseekV4DecoderLayerBase) -> None:
+        """The mhc_pre buckets and mhc_post; one layer is the template for all."""
+        from sglang.kernels.ops.layernorm.mhc import mhc_post, prewarm_mhc_pre
+
         residual = torch.zeros(
             (1, layer.hc_mult, layer.hidden_size),
             dtype=torch.bfloat16,
@@ -5567,16 +5621,6 @@ class DeepseekV4ForCausalLM(
                 dtype=torch.float32,
                 device=residual.device,
             ),
-        )
-        torch.cuda.synchronize()
-        compile_secs = time.perf_counter() - tic
-        # Runs before init_memory_pool(); don't let transients skew pool sizing.
-        torch.cuda.empty_cache()
-        get_parallel().tp_group.barrier()
-        logger.info(
-            "DeepSeek V4 MHC prewarm at load: compile %.1fs, rank sync +%.1fs",
-            compile_secs,
-            time.perf_counter() - tic - compile_secs,
         )
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]], is_nextn=False):
