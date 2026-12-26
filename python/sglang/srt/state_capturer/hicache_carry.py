@@ -359,6 +359,11 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
         _enqueue(plans)
     if plans and _outstanding:
         _protect_loaded(plans)
+    if _defer_load and plans:
+        # Last: a line that fails to log leaves the load queued and protected.
+        loads = _counters.loads
+        if loads & (loads - 1) == 0 or loads % 1024 == 0:
+            _log_counters(idle=False, now=time.time())
 
 
 def _enqueue(plans: list) -> None:
@@ -384,8 +389,6 @@ def _enqueue(plans: list) -> None:
     counters.loads += 1
     counters.rows += rows
     counters.items += len(plans)
-    if counters.loads & (counters.loads - 1) == 0 or counters.loads % 1024 == 0:
-        _log_counters(idle=False, now=time.time())
 
 
 def settle(site: str) -> None:

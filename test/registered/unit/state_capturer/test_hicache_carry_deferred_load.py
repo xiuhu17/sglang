@@ -1240,6 +1240,28 @@ class TestQueuedCopies(_DeferredLoadTestCase):
 
         self._same(scenario)
 
+    def test_a_load_whose_counter_line_fails_is_queued_and_protected(self):
+        """The line is logged last: the load that raises there has stamped its
+        slots for the captures in flight, as the load made in place has."""
+        raised = []
+
+        def scenario():
+            host, rows = self._carried()
+            slots = _slots((200, 216))
+            outputs = self._output(slots, _rows(16, seed=2))
+            try:
+                hicache_carry.load(host, slots)
+                raised.append(False)
+            except OSError:
+                raised.append(True)
+            for output in outputs:
+                output.finalize()
+            self._assert_device(slots, rows)
+
+        with mock.patch.object(hicache_carry, "_log_counters", side_effect=OSError):
+            self._same(scenario)
+        self.assertEqual(raised, [False, True])
+
 
 class TestDroppedOutputs(_DeferredLoadTestCase):
     """An output D dropped without finalize() while copies are queued.
@@ -1327,12 +1349,10 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
         # Nothing raised; that nothing is left queued or recorded, the scenario
         # has asserted.
         self.assertIsNone(in_place[0])
-        self.assertIsNone(deferred[0])
-        if state != "kept_load_into_its_slots":
-            # There D never wrote the rows the deferred backup waited for, so
-            # neither run carries them and what each carries instead is not
-            # specified.
-            self.assertEqual(in_place, deferred)
+        # Also where D was to write the slots a load kept a copy for: D never
+        # wrote the rows the deferred backup waited for, so neither run carries
+        # them, and both carry the same instead.
+        self.assertEqual(in_place, deferred)
 
     def test_dropped_on_the_scheduler_thread_in_the_middle_of_a_settle(self):
         """D is collected inside the first copy of a settle; in place, before
