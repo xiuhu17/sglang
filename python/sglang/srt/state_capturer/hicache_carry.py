@@ -55,6 +55,9 @@ _deferred: dict[int, list] = {}
 _reloads: dict[int, list] = {}
 # The deferral that backups inside ``deferring_inflight`` join: (id, device slots).
 _active: Optional[tuple[int, torch.Tensor]] = None
+# Loads that wrote rows: a stash tells from it whether one ran inside it. Never
+# reset.
+_row_loads = 0
 
 
 def _capturers() -> list[BaseTopkCapturer]:
@@ -242,6 +245,7 @@ def backup(
 
 def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
     """Copy the carry at ``host_indices`` into the capturer at ``device_indices``."""
+    global _row_loads
     plans = []
     for capturer in _capturers():
         if device_indices.numel() == 0:
@@ -260,6 +264,8 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
         if not carry.valid[host].all():
             raise _never_backed_up(capturer)
         plans.append((capturer, carry, device, host))
+    if plans:
+        _row_loads += 1
     for capturer, carry, device, host in plans:
         _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
     if plans and _outstanding:
@@ -399,12 +405,20 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
     )
     deferral_id = next(_deferral_ids)
     previous, _active = _active, (deferral_id, slots)
+    row_loads = _row_loads
     try:
         yield
     finally:
         _active = previous
         if deferral_id in _deferred:
-            _wait_for_outstanding(deferral_id)
+            if _outstanding or _row_loads != row_loads:
+                # Also after a load inside the block, which can have replaced
+                # the rows the outputs wrote: with no output left to wait for,
+                # the host rows stay invalid and a load of them raises.
+                _wait_for_outstanding(deferral_id)
+            else:
+                # Every output in flight ended inside the block: copy now.
+                _resolve(deferral_id)
 
 
 def on_flush_cache() -> None:

@@ -356,6 +356,76 @@ class TestCaptureOutputLifecycle(_CarryTestCase):
         self._assert_device(_slots((200, 216)), rows)
         self._assert_drained()
 
+    def test_a_stash_whose_outputs_are_all_dropped_inside_it_still_carries_its_rows(
+        self,
+    ):
+        """The stash ends with no output left in flight for its deferred backup to
+        wait for: waiting for none, it would never copy, and a load of those host
+        rows would raise."""
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        rows = _rows(16, seed=27)
+        self._write(slots, rows)
+        outputs = self._output(_slots((300, 316)), _rows(16, seed=28))
+        req, pool = _req(slots)
+
+        with self.assertLogs(hicache_carry.logger, "WARNING"):
+            with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+                hicache_carry.backup(slots, host, HOST_ROWS)
+                del outputs
+                gc.collect()
+
+        hicache_carry.load(host, _slots((200, 216)))
+        self._assert_device(_slots((200, 216)), rows)
+        self._assert_drained()
+        self.assertFalse(hicache_carry._deferred)
+
+    def test_a_stash_whose_outputs_are_all_finalized_inside_it_carries_the_final_rows(
+        self,
+    ):
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        final = _rows(16, seed=29)
+        outputs = self._output(slots, final)
+        req, pool = _req(slots)
+
+        with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+            hicache_carry.backup(slots, host, HOST_ROWS)
+            for output in outputs:
+                output.finalize()
+
+        hicache_carry.load(host, _slots((200, 216)))
+        self._assert_device(_slots((200, 216)), final)
+        self._assert_drained()
+        self.assertFalse(hicache_carry._deferred)
+
+    def test_a_stash_that_a_load_ran_inside_does_not_carry_the_loaded_rows(self):
+        """With its outputs all finalized inside it, a load into its slots inside it
+        too leaves the loaded rows there, whichever came first. The stash does not
+        copy them at its end: its host rows stay invalid, as they did before a
+        stash copied at its end at all."""
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        loaded_host = _slots((600, 616))
+        self._write(_slots((100, 116)), _rows(16, seed=30))
+        hicache_carry.backup(_slots((100, 116)), loaded_host, HOST_ROWS)
+        req, pool = _req(slots)
+
+        for load_first in (False, True):
+            with self.subTest(load_first=load_first):
+                outputs = self._output(slots, _rows(16, seed=31))
+                with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+                    hicache_carry.backup(slots, host, HOST_ROWS)
+                    if load_first:
+                        hicache_carry.load(loaded_host, slots)
+                    for output in outputs:
+                        output.finalize()
+                    if not load_first:
+                        hicache_carry.load(loaded_host, slots)
+
+                self.assertFalse(hicache_carry._outstanding)
+                for capturer in (self.experts, self.indexer):
+                    self.assertFalse(capturer._hicache_carry.valid[host].any())
+                with self.assertRaisesRegex(RuntimeError, "never backed up"):
+                    hicache_carry.load(host, _slots((200, 216)))
+
     def test_the_output_returned_through_the_pipeline_takes_over_the_first_stages_id(
         self,
     ):
