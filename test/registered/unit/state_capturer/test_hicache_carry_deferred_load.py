@@ -10,11 +10,13 @@ import collections
 import contextlib
 import gc
 import hashlib
+import inspect
 import itertools
 import logging
 import os
 import random
 import sys
+import textwrap
 import threading
 import unittest
 from pathlib import Path
@@ -83,6 +85,56 @@ def _without_guard(guard):
             settle(site)
 
     with mock.patch.object(hicache_carry, "settle", mutant):
+        yield
+
+
+@contextlib.contextmanager
+def _without_the_check_at_the_end_of_a_stash():
+    """``deferring_inflight`` with its check for queued copies taken out."""
+    taken = []
+
+    class TakeOut(ast.NodeTransformer):
+        def visit_If(self, node):
+            if ast.unparse(node.test) != "_defer_load and _queue":
+                return self.generic_visit(node)
+            taken.append(node)
+
+    source = textwrap.dedent(inspect.getsource(hicache_carry.deferring_inflight))
+    tree = ast.fix_missing_locations(TakeOut().visit(ast.parse(source)))
+    (check,) = taken
+    assert isinstance(check.body[0], ast.Raise) and len(check.body) == 1
+    scope = {}
+    exec(compile(tree, hicache_carry.__file__, "exec"), vars(hicache_carry), scope)
+    mutant = scope["deferring_inflight"]
+    with mock.patch.object(hicache_carry, "deferring_inflight", mutant):
+        yield
+
+
+@contextlib.contextmanager
+def _counting_a_load_when_its_copies_are_made():
+    """``_row_loads`` counted when ``settle`` has made a deferred load's copies
+    instead of when ``load`` queues them."""
+    load, settle = hicache_carry.load, hicache_carry.settle
+
+    def queued_loads():
+        return sum(1 for item in hicache_carry._queue if item[4])
+
+    def mutant_load(host_indices, device_indices):
+        loads = hicache_carry._counters.loads
+        load(host_indices, device_indices)
+        hicache_carry._row_loads -= hicache_carry._counters.loads - loads
+
+    def mutant_settle(site):
+        queued = queued_loads()
+        try:
+            settle(site)
+        finally:
+            hicache_carry._row_loads += queued - queued_loads()
+
+    with (
+        mock.patch.object(hicache_carry, "load", mutant_load),
+        mock.patch.object(hicache_carry, "settle", mutant_settle),
+    ):
         yield
 
 
@@ -260,13 +312,27 @@ globals().update(_existing_tests_with_deferred_loads())
 
 
 class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
-    """Random schedules with reads and writes of the rows mixed in, run with the
-    loads copied in place and deferred. Nothing settles between the events, so
-    that copies stay queued until an event's own guard makes them."""
+    """Random schedules with reads and writes of the rows mixed in, and stashes
+    with backups, loads and ends of outputs inside them, run with the loads
+    copied in place and deferred. Nothing settles between the events, so that
+    copies stay queued until an event's own guard makes them."""
 
     PARTS, STEPS = 4, 150
-    POKES = ("read", "retract", "write", "look", "release", "drop", "grow", "flush")
-    WEIGHTS = (4, 3, 3, 3, 2, 2, 1, 1)
+    POKES = (
+        "read",
+        "retract",
+        "write",
+        "look",
+        "release",
+        "drop",
+        "grow",
+        "flush",
+        "stash",
+    )
+    WEIGHTS = (4, 3, 3, 3, 2, 2, 1, 1, 4)
+    # What runs inside a stash, in any number and order.
+    INSIDE = ("backup", "load", "land", "drop")
+    INSIDE_WEIGHTS = (3, 2, 3, 1)
 
     def _trace(self, seed):
         """What every reader got, every row copy in order, and what the carry
@@ -310,6 +376,65 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
             picked = rng.sample(range(DEVICE_ROWS), rng.randint(1, 12))
             return torch.tensor(picked, dtype=torch.int64)
 
+        def stash(schedule):
+            """A stash of a chunk with backups of its slots, loads and ends of
+            outputs inside it, then a load of the host rows it backed up to."""
+            if not schedule.chunks:
+                return
+            chunk = rng.choice(schedule.chunks)
+            count = chunk.slots.numel()
+            host = schedule._take(schedule.free_host, count)
+            if host is None:
+                return
+            inside = rng.choices(self.INSIDE, self.INSIDE_WEIGHTS, k=rng.randint(1, 6))
+            deferred, ran = set(hicache_carry._deferred), []
+            req, pool = _req(chunk.slots)
+            with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+                for kind in inside:
+                    ready = [group for group in schedule.groups if not group.waits]
+                    if kind == "backup":
+                        hicache_carry.backup(chunk.slots, host, HOST_ROWS)
+                    elif kind == "load" and ready:
+                        # Into the slots of the stash, or into free ones.
+                        group = rng.choice(ready)
+                        size = group.host.numel()
+                        into = chunk.slots[:size]
+                        if size > count or rng.random() < 0.4:
+                            into = schedule._take(schedule.free_device, size)
+                            if into is None:
+                                continue
+                            schedule.free_device.extend(into.tolist())
+                        hicache_carry.load(group.host, into)
+                    elif kind in ("land", "drop") and schedule.inflight:
+                        if kind == "drop":
+                            schedule.inflight[0].outputs = []
+                        schedule._land()
+                    else:
+                        continue
+                    ran.append(kind)
+                backups = set(hicache_carry._deferred) - deferred
+            # How the stash ended: with no backup deferred, or with its backup
+            # waiting for outputs, never to be copied, or copied.
+            end = "none"
+            for backup in backups:
+                waits = hicache_carry._waiting.get(backup)
+                end = "copied" if waits is None else "waits" if waits else "never"
+            # A load of its host rows, refused unless they were copied.
+            outcome = "no slots"
+            into = schedule._take(schedule.free_device, count)
+            if into is not None:
+                schedule.free_device.extend(into.tolist())
+                try:
+                    hicache_carry.load(host, into)
+                    outcome = "loaded"
+                except RuntimeError as error:
+                    outcome = str(error)
+            schedule.free_host.extend(host.tolist())
+            trace.append(("stash", tuple(ran), end, outcome))
+            self.stashes[end, outcome == "loaded"] += 1
+            if backups:
+                self.inside.update(ran)
+
         def poke(schedule):
             kind = rng.choices(self.POKES, self.WEIGHTS)[0]
             if kind == "read":
@@ -342,6 +467,8 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
                     schedule.host_ready[group.host] = False
                     schedule.free_host.extend(group.host.tolist())
                 schedule.groups.clear()
+            elif kind == "stash":
+                stash(schedule)
 
         with (
             mock.patch.object(hicache_carry, "_copy_rows", recorded_copy),
@@ -377,6 +504,7 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
 
     def test_every_reader_and_every_copy_gets_the_bytes_it_gets_in_place(self):
         self.queued = 0
+        self.stashes, self.inside = collections.Counter(), collections.Counter()
         sites = collections.Counter()
         for seed in range(6):
             traces = []
@@ -388,10 +516,10 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
                     traces.append(self._trace(seed))
                     for site, stats in hicache_carry._counters.sites.items():
                         sites[site] += stats[1]
-            # A dropped output is released at the next settle instead of when it
-            # is collected, so the copies of a backup that waited for it move
-            # past the events that settle nothing. The copies are compared in
-            # their own order, and so is everything else.
+            # A deferred load's copies are made at the next settle, and an
+            # output dropped is released there, so those copies move past the
+            # events that settle nothing, the load itself among them. The copies
+            # are compared in their own order, and so is everything else.
             for copies in (True, False):
                 in_place, deferred = (
                     [entry for entry in trace if (entry[0] == "copy") == copies]
@@ -404,6 +532,13 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
         self.assertGreaterEqual(self.queued, 6)
         for site in hicache_carry._SITES:
             self.assertGreater(sites[site], 0, site)
+        # Stashes ended in every way, with every kind of event inside them: a
+        # load of their host rows is refused when their backup waits or is
+        # never to be copied, and loads them when it was copied.
+        for end, loaded in (("waits", False), ("never", False), ("copied", True)):
+            self.assertGreater(self.stashes[end, loaded], 0, (end, loaded))
+        for kind in self.INSIDE:
+            self.assertGreater(self.inside[kind], 0, kind)
 
 
 # Every call of settle() in the engine: (file, function, site, the scenario of
@@ -761,92 +896,292 @@ class TestGuards(_DeferredLoadTestCase):
 
 
 class TestStashes(_DeferredLoadTestCase):
-    def _stash_with_a_load(self):
-        """A stash that backs up its slots and then loads other rows into them,
-        with its outputs still in flight at its end."""
-        loaded_host, loaded = self._carried()
-        slots, host = _slots((0, 16)), _slots((500, 516))
-        final = _rows(16, seed=2)
-        outputs = self._output(slots, final)
-        with self._stash(slots):
-            hicache_carry.backup(slots, host, HOST_ROWS)
-            hicache_carry.load(loaded_host, slots)
-        at_end = (
-            len(hicache_carry._outstanding),
-            len(hicache_carry._waiting),
-            len(hicache_carry._deferred),
-        )
-        return outputs, host, final, loaded, at_end
+    """Loads and ends of outputs inside a stash, in place and deferred.
 
-    def _load_the_stashed_rows(self, host, final, loaded):
-        slots = _slots((200, 216))
-        hicache_carry.load(host, slots)
-        hicache_carry.settle("loop")
-        buffers = [c.host_cache.buffer[slots] for c in (self.experts, self.indexer)]
+    A stash that finds no output left in flight at its end copies its backup
+    there, unless a load ran inside it: then its backup is never copied and a
+    load of its rows raises. That is what the carry does today with the loads
+    in place, and these tests hold the deferred loads to it; they do not say
+    which rows those operations should carry.
+    """
+
+    def _prepare(self):
+        """A request's slots with two outputs in flight that write its final
+        rows, and other rows carried, ready to load."""
+        self.loaded_host, self.loaded = self._carried()
+        self.slots, self.host = _slots((0, 16)), _slots((500, 516))
+        self.final = _rows(16, seed=2)
+        self._write(self.slots, _rows(16, seed=3))
+        self.outputs = self._output(self.slots, self.final)
+        # What only a run with deferred loads has to show.
+        self.seen = {}
+
+    def _tables(self):
+        """The outputs in flight, what waits for them (_waiting, _waiters,
+        _deferred, _reloads), and whether the rows of the stash are valid;
+        read through no call of the carry."""
+        valid = torch.stack(
+            [c._hicache_carry.valid[self.host] for c in (self.experts, self.indexer)]
+        )
         return (
-            all(torch.equal(rows, final) for rows in buffers),
-            all(torch.equal(rows, loaded) for rows in buffers),
             len(hicache_carry._outstanding),
             len(hicache_carry._waiting),
+            len(hicache_carry._waiters),
             len(hicache_carry._deferred),
             len(hicache_carry._reloads),
+            "valid" if valid.all() else "mixed" if valid.any() else "invalid",
         )
 
-    def test_a_stash_with_a_load_inside_carries_the_final_rows(self):
+    def _queued(self):
+        return [
+            (item[0].host_cache.name, item[2].tolist()) for item in hicache_carry._queue
+        ]
+
+    def _copies_of_a_load(self, slots):
+        """What one load into ``slots`` queues: a copy per capturer."""
+        return [
+            (c.host_cache.name, slots.tolist()) for c in (self.experts, self.indexer)
+        ]
+
+    def _settles(self):
+        return sum(stats[0] for stats in hicache_carry._counters.sites.values())
+
+    def _load_the_rows_of_the_stash(self):
+        """Into other slots: how that raises, or whether they are the final
+        rows and whether they are the loaded rows."""
+        slots = _slots((200, 216))
+        self.seen["before_the_load"] = (
+            self._queued(),
+            hicache_carry._row_loads,
+            len(hicache_carry._dropped),
+        )
+        try:
+            hicache_carry.load(self.host, slots)
+        except RuntimeError as error:
+            self.seen["after_the_refused_load"] = (
+                self._queued(),
+                hicache_carry._row_loads,
+            )
+            # The next guard makes the copies the refused load left queued.
+            hicache_carry.backup(_slots((400, 416)), _slots((700, 716)), HOST_ROWS)
+            self.seen["after_a_guard"] = self._queued()
+            return str(error)
+        hicache_carry.settle("loop")
+        buffers = [c.host_cache.buffer[slots] for c in (self.experts, self.indexer)]
+        return tuple(
+            all(torch.equal(got, rows) for got in buffers)
+            for rows in (self.final, self.loaded)
+        )
+
+    def _outputs_end_inside_the_stash_with_a_load(self, load_first):
+        """Its backup, then the end of its outputs and a load into its slots,
+        in either order."""
+        self._prepare()
+        with self._stash(self.slots):
+            hicache_carry.backup(self.slots, self.host, HOST_ROWS)
+            if load_first:
+                hicache_carry.load(self.loaded_host, self.slots)
+            for output in self.outputs:
+                output.finalize()
+            if not load_first:
+                hicache_carry.load(self.loaded_host, self.slots)
+            settles = self._settles()
+        self.seen["at_the_end"] = self._queued(), self._settles() - settles
+        return self._tables(), self._load_the_rows_of_the_stash()
+
+    def _outputs_end_inside_the_stash_after_a_load_before_it(self):
+        """A load into other slots, then the stash: its backup and the end of
+        its outputs."""
+        self._prepare()
+        hicache_carry.load(self.loaded_host, _slots((300, 316)))
+        self.seen["at_the_start"] = self._queued()
+        row_loads = hicache_carry._row_loads
+        with self._stash(self.slots):
+            hicache_carry.backup(self.slots, self.host, HOST_ROWS)
+            inside = len(hicache_carry._deferred), hicache_carry._row_loads - row_loads
+            for output in self.outputs:
+                output.finalize()
+        self.seen["at_the_end"] = self._queued()
+        return inside, self._tables(), self._load_the_rows_of_the_stash()
+
+    def _outputs_end_after_the_stash_with_a_load(self, dropped):
+        """Its backup and a load into its slots, with its outputs in flight at
+        its end; they are finalized after it, or dropped."""
+        self._prepare()
+        with self._stash(self.slots):
+            hicache_carry.backup(self.slots, self.host, HOST_ROWS)
+            hicache_carry.load(self.loaded_host, self.slots)
+            settles = self._settles()
+        self.seen["at_the_end"] = self._queued(), self._settles() - settles
+        at_the_end, warned = self._tables(), 0
+        if dropped:
+            with self.assertLogs(hicache_carry.logger, "WARNING") as logs:
+                self.outputs = None
+                gc.collect()
+            warned = sum(
+                "was dropped without finalize()" in record.getMessage()
+                for record in logs.records
+            )
+        else:
+            for output in self.outputs:
+                output.finalize()
+        return at_the_end, warned, self._load_the_rows_of_the_stash(), self._tables()
+
+    def _outputs_end_inside_the_stash_with_a_copy_queued(self):
+        """Its backup and the end of its outputs, then a copy put in the queue
+        with no load, as nothing but a test can."""
+        self._prepare()
+        row_loads, raised = hicache_carry._row_loads, None
+        try:
+            with self._stash(self.slots):
+                hicache_carry.backup(self.slots, self.host, HOST_ROWS)
+                for output in self.outputs:
+                    output.finalize()
+                hicache_carry._queue.append(
+                    (
+                        self.experts,
+                        self.experts._hicache_carry,
+                        _slots((200, 216)),
+                        self.loaded_host,
+                        16,
+                    )
+                )
+        except RuntimeError as error:
+            raised = str(error)
+        return (
+            raised,
+            hicache_carry._row_loads - row_loads,
+            self._tables(),
+            self._queued(),
+        )
+
+    def test_a_load_inside_a_stash_whose_outputs_end_inside_it(self):
+        """No output is left at its end and a load ran inside it: its backup
+        is never copied, and a load of its rows raises."""
+        for load_first in (False, True):
+            with self.subTest(load_first=load_first):
+                (tables, later), _ = self._same(
+                    lambda: self._outputs_end_inside_the_stash_with_a_load(load_first)
+                )
+                self.assertEqual(tables, (0, 1, 0, 1, 0, "invalid"))
+                self.assertIn("never backed up", later)
+                # With deferred loads: the end of the stash settled nothing. A
+                # finalize() after the load made its copies; with none after
+                # it they are still queued.
+                queued = [] if load_first else self._copies_of_a_load(self.slots)
+                self.assertEqual(self.seen["at_the_end"], (queued, 0))
+                # With no dropped output to release, the refused load settled
+                # nothing either: it queued nothing and counted nothing.
+                self.assertEqual(self.seen["before_the_load"], (queued, 1, 0))
+                self.assertEqual(self.seen["after_the_refused_load"], (queued, 1))
+                self.assertEqual(self.seen["after_a_guard"], [])
+
+    def test_a_load_before_a_stash_whose_outputs_end_inside_it(self):
+        """The load did not run inside the stash, though with deferred loads
+        its copies are made there: the stash copies its backup at its end."""
+        (inside, tables, later), _ = self._same(
+            self._outputs_end_inside_the_stash_after_a_load_before_it
+        )
+        # Its backup is deferred, and no load counted inside it.
+        self.assertEqual(inside, (1, 0))
+        self.assertEqual(tables, (0, 0, 0, 0, 0, "valid"))
+        self.assertEqual(later, (True, False))
+        # With deferred loads: the stash starts with the copies of the one
+        # load queued, and its backup makes them.
+        self.assertEqual(
+            self.seen["at_the_start"], self._copies_of_a_load(_slots((300, 316)))
+        )
+        self.assertEqual(self.seen["at_the_end"], [])
+
+    def test_a_load_inside_a_stash_whose_outputs_end_after_it(self):
         """The deferred backup copies its slots once the outputs have written
         them, and the rows loaded into them are written again after it."""
 
         def scenario():
-            outputs, host, final, loaded, at_end = self._stash_with_a_load()
-            for output in outputs:
-                output.finalize()
-            return at_end, self._load_the_stashed_rows(host, final, loaded)
+            return self._outputs_end_after_the_stash_with_a_load(dropped=False)
 
-        read, _ = self._same(scenario)
-        self.assertEqual(read, ((2, 2, 1), (True, False, 0, 0, 0, 0)))
+        (at_the_end, _, later, tables), _ = self._same(scenario)
+        self.assertEqual(at_the_end, (2, 2, 2, 1, 1, "invalid"))
+        self.assertEqual(later, (True, False))
+        self.assertEqual(tables, (0, 0, 0, 0, 0, "valid"))
+        # With deferred loads: the end of the stash settled nothing, and left
+        # the copies of the load inside it queued.
+        self.assertEqual(
+            self.seen["at_the_end"], (self._copies_of_a_load(self.slots), 0)
+        )
+        # The guard of finalize() makes them before the outputs write the
+        # slots. Made at release_output() instead, they would replace the rows
+        # the first output wrote, and the backup would copy those for its
+        # capturer: neither the final rows nor the loaded rows.
+        (finalize,) = (
+            (str(_SRT / file), line)
+            for file, _, site, line in _guards()
+            if site == "finalize"
+        )
+        (_, _, later, _), _ = self._run(scenario, defer=True, without=finalize)
+        self.assertEqual(later, (False, False))
 
-    def test_a_stash_with_a_load_inside_whose_outputs_are_dropped(self):
-        """With no output to write them, the slots hold the loaded rows when the
-        deferred backup copies them."""
+    def test_a_load_inside_a_stash_whose_outputs_are_dropped_after_it(self):
+        """With no output to write them, the slots hold the loaded rows when
+        the deferred backup copies them."""
+        (at_the_end, warned, later, tables), _ = self._same(
+            lambda: self._outputs_end_after_the_stash_with_a_load(dropped=True)
+        )
+        self.assertEqual(at_the_end, (2, 2, 2, 1, 1, "invalid"))
+        self.assertEqual(warned, 2)
+        self.assertEqual(later, (False, True))
+        self.assertEqual(tables, (0, 0, 0, 0, 0, "valid"))
 
-        def scenario():
-            outputs, host, final, loaded, at_end = self._stash_with_a_load()
-            with self.assertLogs(hicache_carry.logger, "WARNING") as logs:
-                del outputs
-                gc.collect()
-            dropped = sum("dropped without finalize()" in m for m in logs.output)
-            return at_end, dropped, self._load_the_stashed_rows(host, final, loaded)
+    def test_a_stash_does_not_copy_at_its_end_with_a_copy_queued(self):
+        """A stash that copies its backup at its end raises instead with a copy
+        still queued, which may have to write the rows the backup reads."""
+        (raised, row_loads, tables, queued), _ = self._run(
+            self._outputs_end_inside_the_stash_with_a_copy_queued, defer=True
+        )
+        self.assertIn("with 1 load row copies still queued", raised)
+        self.assertEqual(row_loads, 0)
+        # It raised before it copied, and made no queued copy.
+        self.assertEqual(tables, (0, 0, 0, 1, 0, "invalid"))
+        self.assertEqual(queued, [("routed_experts", list(range(200, 216)))])
 
-        read, _ = self._same(scenario)
-        self.assertEqual(read, ((2, 2, 1), 2, (False, True, 0, 0, 0, 0)))
+        # Without the check, the stash copies its backup past the queued copy.
+        with _without_the_check_at_the_end_of_a_stash():
+            (raised, row_loads, tables, queued), _ = self._run(
+                self._outputs_end_inside_the_stash_with_a_copy_queued, defer=True
+            )
+        self.assertIsNone(raised)
+        self.assertEqual(row_loads, 0)
+        self.assertEqual(tables, (0, 0, 0, 0, 0, "valid"))
+        self.assertEqual(len(queued), 1)
 
-    def test_a_stash_that_copies_at_its_end_finds_no_copy_queued(self):
-        """Its backup made the copies queued before it, and a load after its
-        backup keeps it from copying at its end."""
-        resolve = hicache_carry._resolve
-        queued = []
+    def test_a_load_is_counted_when_it_is_queued(self):
+        """A stash tells a load inside it by the count of loads. Were a load
+        counted when its copies are made, a stash would miss one inside it
+        whose copies are made after it, and take one before it whose copies
+        are made inside it for one of its own."""
 
-        def recorded_resolve(deferral_id):
-            queued.append(len(hicache_carry._queue))
-            resolve(deferral_id)
+        def inside():
+            return self._outputs_end_inside_the_stash_with_a_load(load_first=False)
 
-        def scenario():
-            loaded_host, _ = self._carried()
-            slots, host = _slots((0, 16)), _slots((500, 516))
-            final = _rows(16, seed=2)
-            outputs = self._output(slots, final)
-            hicache_carry.load(loaded_host, _slots((200, 216)))
-            with self._stash(slots):
-                hicache_carry.backup(slots, host, HOST_ROWS)
-                for output in outputs:
-                    output.finalize()
-            hicache_carry.load(host, _slots((216, 232)))
-            return self._get_topk(_slots((216, 232))).equal(final)
+        def before():
+            return self._outputs_end_inside_the_stash_after_a_load_before_it()
 
-        with mock.patch.object(hicache_carry, "_resolve", recorded_resolve):
-            read, _ = self._same(scenario)
-        self.assertTrue(read)
-        self.assertEqual(queued, [0, 0])
+        with _counting_a_load_when_its_copies_are_made():
+            # The load inside the stash is missed: the check at its end raises,
+            read, _ = self._run(inside, defer=True)
+            self.assertEqual(read[:2], ("raised", "RuntimeError"))
+            self.assertIn("with 2 load row copies still queued", read[2])
+            # and without the check its backup is copied and its rows load.
+            with _without_the_check_at_the_end_of_a_stash():
+                (tables, later), _ = self._run(inside, defer=True)
+            self.assertEqual(tables, (0, 0, 0, 0, 0, "valid"))
+            self.assertEqual(later, (True, False))
+            # The load before the stash counts inside it: its backup is never
+            # copied, and its rows are invalid.
+            (counted, tables, later), _ = self._run(before, defer=True)
+            self.assertEqual(counted, (1, 1))
+            self.assertEqual(tables, (0, 1, 0, 1, 0, "invalid"))
+            self.assertIn("never backed up", later)
 
 
 class TestRefusedLoads(_DeferredLoadTestCase):

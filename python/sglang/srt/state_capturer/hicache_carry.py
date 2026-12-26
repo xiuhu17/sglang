@@ -719,6 +719,14 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
                 _wait_for_outstanding(deferral_id)
             else:
                 # Every output in flight ended inside the block: copy now.
+                if _defer_load and _queue:
+                    # The block's backup made the queued copies and no load ran
+                    # inside the block, so none can be queued here. One that
+                    # was would still have to write rows that are read here.
+                    raise RuntimeError(
+                        "HiCache carry stash is about to copy its backup with "
+                        f"{len(_queue)} load row copies still queued"
+                    )
                 _resolve(deferral_id)
 
 
