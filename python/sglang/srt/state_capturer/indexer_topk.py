@@ -79,11 +79,13 @@ GROUP_DECODE_ENV = "SGLANG_INDEXER_GROUP_DECODE_CONVERSION"
 CHECK_GROUP_DECODE_ENV = "SGLANG_INDEXER_CHECK_GROUP_DECODE_CONVERSION"
 # Set to 1, the scheduler does not wait for the flush of an eviction, which a
 # thread runs, and the eviction drops only the blocks of the file that no row
-# was written to or read from in the last two rounds; a write that fills
-# ``SGLANG_INDEXER_NVME_EVICT_BYTES`` while the thread runs leaves the round to
-# a later write. The rows are the same: dropping a page changes no byte of the
-# file. A cache that carries rows for HiCache, which copies rows to and from
-# the buffer itself, evicts as it does without the switch.
+# was written to or read from in the last two rounds, or, where pages are not
+# of ``_RANGE_DROP_PAGE_BYTES`` bytes, the file in a round with such a block;
+# a write that fills ``SGLANG_INDEXER_NVME_EVICT_BYTES`` while the thread runs
+# leaves the round to a later write. The rows are the same: dropping a page
+# changes no byte of the file. A cache that carries rows for HiCache, which
+# copies rows to and from the buffer itself, evicts as it does without the
+# switch.
 BACKGROUND_EVICT_ENV = "SGLANG_INDEXER_NVME_BACKGROUND_EVICT"
 # A multiple of the page size.
 _EVICT_BLOCK_BYTES = 2 * 1024 * 1024
