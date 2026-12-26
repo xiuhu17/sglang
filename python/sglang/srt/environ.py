@@ -925,6 +925,10 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # off: a HiCache load-back copies its captured routing rows in place; on: it
+    # queues the copy until the overlap loop has launched the forward. Any other
+    # value fails at startup.
+    SGLANG_HICACHE_CARRY_DEFER_LOAD = EnvStr("off")
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)

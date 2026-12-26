@@ -25,6 +25,7 @@ from sglang.srt.runtime_context import (
     get_parallel,
     get_resources,
 )
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.routed_experts_store import (
     Admission,
     ForcingBatch,
@@ -235,6 +236,7 @@ class RoutedExpertsForcing:
         if end <= start:
             return
         slots = req_to_token[req.kv.req_pool_idx, start:end].to("cpu", torch.int64)
+        hicache_carry.settle("snapshot_on_retract")
         rows = self.layout.narrow(self._host_table[slots].numpy())
         state.held = state.held.extended(
             RouteSegment(start=start, routes=self.store.keep(rows))

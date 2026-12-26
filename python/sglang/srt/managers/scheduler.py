@@ -2291,6 +2291,9 @@ class Scheduler(
                 batch_result = None
                 self._sched_idled = True
 
+            # The forward is launched: deferred HiCache carry row copies run now.
+            hicache_carry.settle_in_loop(bool(batch))
+
             # Process the last batch
             if self.last_batch:
                 if not process_last_batch_early:

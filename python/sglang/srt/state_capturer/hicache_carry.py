@@ -27,18 +27,33 @@ backup needs the row the capture in flight writes there. That load keeps a copy 
 its rows instead and writes them again once those captures have landed, after the
 backup has copied the slot.
 
-All calls run on the scheduler thread, which also finalizes capture outputs.
+With ``SGLANG_HICACHE_CARRY_DEFER_LOAD=on`` a ``load`` validates, stamps and keeps
+its copy as before but only queues the row copy. ``settle`` runs the queue in load
+order: once per overlap event loop iteration, after the forward has been launched,
+and before every read or write of a capturer host buffer or a store. A queued copy
+therefore moves past no access to its rows, and every reader gets the rows it gets
+with ``off``.
+
+All calls run on the scheduler thread, which also finalizes capture outputs. The
+one exception is the callback of an output dropped without ``finalize()``, which
+runs wherever the output is collected: with deferred loads it only records the
+output, and the scheduler thread releases it at its next ``settle``.
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import itertools
 import logging
+import threading
+import time
 import weakref
 from typing import TYPE_CHECKING, Iterator, Optional
 
 import torch
+
+from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
     from sglang.srt.state_capturer.base import BaseTopkCapturer
@@ -73,6 +88,63 @@ _row_loads = 0
 _kept_loads = 0
 _skipping_outputs = 0
 _skipped_slots = 0
+
+
+def _defer_load_from_env() -> bool:
+    value = envs.SGLANG_HICACHE_CARRY_DEFER_LOAD.get()
+    if value not in ("off", "on"):
+        raise ValueError(
+            f"SGLANG_HICACHE_CARRY_DEFER_LOAD must be 'off' or 'on', got {value!r}"
+        )
+    return value == "on"
+
+
+# Whether a load queues its row copy for ``settle`` instead of copying in place.
+_defer_load = _defer_load_from_env()
+# The queued copies, in load order: (capturer, carry, device slots, host slots,
+# rows). ``rows`` is the load's slot count on its last copy and 0 on the others.
+_queue: collections.deque = collections.deque()
+# Outputs dropped without finalize() that ``settle`` has still to release.
+_dropped: collections.deque = collections.deque()
+_settling = False
+# The thread of the first ``settle`` or queued load; every ``settle`` must be on it.
+_scheduler_thread: Optional[int] = None
+
+# Where ``settle`` is called from.
+_SITES = (
+    "loop",
+    "backup",
+    "release_output",
+    "finalize",
+    "get_topk",
+    "on_forward_end",
+    "snapshot_on_retract",
+    "on_flush_cache",
+    "grow",
+    "reset",
+    "dropped",
+)
+_IDLE_LINE_SECONDS = 10.0
+
+
+class _Counters:
+    """What the deferred loads of this process did, for the log. Never reset."""
+
+    def __init__(self):
+        # Loads queued, their device slots, and their copies (one per capturer).
+        self.loads = self.rows = self.items = 0
+        # Slots of the loads whose copies have all been made.
+        self.landed_rows = 0
+        # Outputs released from ``_dropped``; ``settle`` calls refused.
+        self.dropped = self.reentry = self.foreign = 0
+        # site -> [calls, calls that found copies queued, slots copied, seconds].
+        self.sites = {site: [0, 0, 0, 0.0] for site in _SITES}
+        # ``loads`` on the last idle line, and when it was logged.
+        self.idle_loads = 0
+        self.idle_at: Optional[float] = None
+
+
+_counters = _Counters()
 
 
 def _capturers() -> list[BaseTopkCapturer]:
@@ -156,6 +228,7 @@ class _Carry:
     def grow(self, host_size: int) -> None:
         if self.store.shape[0] >= host_size:
             return
+        settle("grow")
         old = self.store.shape[0]
         store = torch.zeros((host_size, *self.store.shape[1:]), dtype=self.store.dtype)
         store[:old].copy_(self.store)
@@ -221,6 +294,7 @@ def backup(
     device_indices: torch.Tensor, host_indices: torch.Tensor, host_size: int
 ) -> None:
     """Copy rows of ``device_indices`` into the carry at ``host_indices``."""
+    settle("backup")
     plans = []
     for capturer in _capturers():
         device, host = _pair(
@@ -256,6 +330,8 @@ def backup(
 def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
     """Copy the carry at ``host_indices`` into the capturer at ``device_indices``."""
     global _row_loads
+    if _dropped:
+        settle("dropped")
     plans = []
     for capturer in _capturers():
         if device_indices.numel() == 0:
@@ -276,10 +352,136 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
         plans.append((capturer, carry, device, host))
     if plans:
         _row_loads += 1
-    for capturer, carry, device, host in plans:
-        _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
+    if not _defer_load:
+        for capturer, carry, device, host in plans:
+            _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
+    elif plans:
+        _enqueue(plans)
     if plans and _outstanding:
         _protect_loaded(plans)
+
+
+def _enqueue(plans: list) -> None:
+    """Queue the row copies of a validated load for the next ``settle``."""
+    global _scheduler_thread
+    if _scheduler_thread is None:
+        _scheduler_thread = threading.get_ident()
+    # Every capturer is indexed by the same device slots.
+    rows = plans[0][2].numel()
+    for index, (capturer, carry, device, host) in enumerate(plans):
+        # Own copies of the slots: ``_pair`` can return views of the caller's
+        # tensors. The store is read at ``settle``, since ``grow`` replaces it.
+        _queue.append(
+            (
+                capturer,
+                carry,
+                device.clone(),
+                host.clone(),
+                rows if index == len(plans) - 1 else 0,
+            )
+        )
+    counters = _counters
+    counters.loads += 1
+    counters.rows += rows
+    counters.items += len(plans)
+    if counters.loads & (counters.loads - 1) == 0 or counters.loads % 1024 == 0:
+        _log_counters(idle=False, now=time.time())
+
+
+def settle(site: str) -> None:
+    """Make the queued row copies, then release the outputs that were dropped.
+
+    Called before anything reads or writes a capturer host buffer or a store, so
+    that it finds the rows a load made in place would have left. A no-op unless
+    loads are deferred.
+    """
+    global _settling, _scheduler_thread
+    if not _defer_load:
+        return
+    counters = _counters
+    thread = threading.get_ident()
+    if _scheduler_thread is None:
+        _scheduler_thread = thread
+    elif thread != _scheduler_thread:
+        counters.foreign += 1
+        raise RuntimeError(
+            f"HiCache carry settle({site}) was called off the scheduler thread"
+        )
+    if _settling:
+        counters.reentry += 1
+        raise RuntimeError(f"HiCache carry settle({site}) was called inside a settle")
+    stats = counters.sites[site]
+    stats[0] += 1
+    _settling = True
+    try:
+        if _queue:
+            stats[1] += 1
+            started = time.perf_counter()
+            try:
+                while _queue:
+                    capturer, carry, device, host, rows = _queue[0]
+                    _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
+                    # Only once it is made, so that a failed copy stays queued.
+                    _queue.popleft()
+                    counters.landed_rows += rows
+                    stats[2] += rows
+            finally:
+                stats[3] += time.perf_counter() - started
+        # After the copies, as when the output had been dropped after those loads.
+        while _dropped:
+            _release(_dropped.popleft())
+            counters.dropped += 1
+    finally:
+        _settling = False
+
+
+def settle_in_loop(has_batch: bool) -> None:
+    """The settle of the overlap event loop, once the iteration has launched its
+    forward if it has a batch: the copies run while the GPU does."""
+    if not _defer_load:
+        return
+    settle("loop")
+    counters = _counters
+    if has_batch or counters.loads == counters.idle_loads:
+        return
+    now = time.time()
+    if counters.idle_at is None or now - counters.idle_at >= _IDLE_LINE_SECONDS:
+        _log_counters(idle=True, now=now)
+
+
+def _tp_rank() -> int:
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().tp_rank
+
+
+def _log_counters(idle: bool, now: float) -> None:
+    """One line of numbers: at 1, 2, 4, ... and every 1024 queued loads, and when
+    the loop is idle with loads queued since the last idle line."""
+    counters = _counters
+    if idle:
+        counters.idle_loads, counters.idle_at = counters.loads, now
+    fields = [
+        f"tp_rank={_tp_rank()}",
+        f"t={now:.3f}",
+        f"idle={int(idle)}",
+        f"loads={counters.loads}",
+        f"rows={counters.rows}",
+        f"items={counters.items}",
+        f"landed_rows={counters.landed_rows}",
+        f"pending_rows={sum(item[4] for item in _queue)}",
+        f"dropped={counters.dropped + len(_dropped)}",
+        f"reentry={counters.reentry}",
+        f"foreign={counters.foreign}",
+    ]
+    for site, (enter, nonempty, rows, seconds) in counters.sites.items():
+        fields += [
+            f"{site}_enter={enter}",
+            f"{site}_nonempty={nonempty}",
+            f"{site}_rows={rows}",
+            f"{site}_sec={seconds:.6f}",
+        ]
+    logger.info("HiCache carry deferred loads: %s", " ".join(fields))
 
 
 def _protect_loaded(plans: list) -> None:
@@ -433,7 +635,12 @@ def _release_dropped(output_id: int) -> None:
             "HiCache carry: capture output %d was dropped without finalize()",
             output_id,
         )
-        release_output(output_id)
+        if _defer_load:
+            # This runs on any thread and inside any call of this module, so it
+            # touches no rows and no bookkeeping: the next ``settle`` releases it.
+            _dropped.append(output_id)
+        else:
+            release_output(output_id)
 
 
 def release_output(output_id: int) -> None:
@@ -441,6 +648,11 @@ def release_output(output_id: int) -> None:
     once it is dropped and will write none."""
     if not output_id:
         return
+    settle("release_output")
+    _release(output_id)
+
+
+def _release(output_id: int) -> None:
     _outstanding.pop(output_id, None)
     # In order, so the latest load into a slot is the last one written again.
     for deferral_id in sorted(_waiters.pop(output_id, ())):
@@ -481,6 +693,8 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
     slots would be a device-to-host sync on every chunk.
     """
     global _active
+    if _dropped:
+        settle("dropped")
     if not _outstanding or not _hicache_enabled(tree_cache) or not _capturers():
         yield
         return
@@ -495,6 +709,8 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
         yield
     finally:
         _active = previous
+        if _dropped:
+            settle("dropped")
         if deferral_id in _deferred:
             if _outstanding or _row_loads != row_loads:
                 # Also after a load inside the block, which can have replaced
@@ -508,6 +724,7 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
 
 def on_flush_cache() -> None:
     """Invalidate every carried row: a flush drops the host KV they went with."""
+    settle("on_flush_cache")
     for capturer in _capturers():
         carry = getattr(capturer, "_hicache_carry", None)
         if carry is not None:
@@ -518,6 +735,11 @@ def on_flush_cache() -> None:
 def reset() -> None:
     """Forget in-flight bookkeeping, e.g. when the capturers are destroyed."""
     global _active, _loaded_at
+    # No queued copy outlives the capturers it writes.
+    settle("reset")
+    while _dropped:
+        _dropped.popleft()
+        _counters.dropped += 1
     for finalizer in list(_tracked.values()):
         finalizer.detach()
     _tracked.clear()

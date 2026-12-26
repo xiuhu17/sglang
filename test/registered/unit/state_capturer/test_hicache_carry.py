@@ -74,6 +74,9 @@ class _CarryTestCase(CustomTestCase):
         self.addCleanup(hicache_carry.reset)
 
     def _write(self, slots, rows):
+        # With deferred loads, what reads or writes the host buffers outside the
+        # carry makes the queued row copies first; this stands in for it.
+        hicache_carry.settle("loop")
         for capturer in (self.experts, self.indexer):
             capturer.host_cache.buffer[slots] = rows
 
@@ -85,6 +88,7 @@ class _CarryTestCase(CustomTestCase):
         ]
 
     def _assert_device(self, slots, rows):
+        hicache_carry.settle("loop")
         for capturer in (self.experts, self.indexer):
             self.assertTrue(torch.equal(capturer.host_cache.buffer[slots], rows))
 
@@ -281,6 +285,7 @@ class TestInflightChunks(_CarryTestCase):
             if rng.random() < 0.7:
                 target = torch.tensor([free_device.pop() for _ in range(n)])
                 hicache_carry.load(host, target)
+                hicache_carry.settle("loop")
                 for capturer in (self.experts, self.indexer):
                     restored = capturer.host_cache.buffer[target]
                     self.assertTrue(
@@ -418,6 +423,7 @@ class TestLoadsWhileCapturesAreInFlight(_CarryTestCase):
                 if load:
                     # Into slots this forward does not write.
                     hicache_carry.load(host, _slots((100, 108)))
+                    hicache_carry.settle("loop")
                 with mock.patch.object(self.experts.host_cache, "buffer") as buffer:
                     output.finalize()
 
@@ -481,6 +487,7 @@ class TestLoadsWhileCapturesAreInFlight(_CarryTestCase):
         self._land(late)
         self._land(inflight)
 
+        hicache_carry.settle("loop")
         for capturer in gone:
             self.assertTrue(torch.equal(capturer.host_cache.buffer[slots], late_rows))
         self._assert_device(slots, rows)
@@ -517,6 +524,7 @@ class TestLoadsWhileCapturesAreInFlight(_CarryTestCase):
         late = self._output(_slots((0, 8)), _rows(8, seed=77))
         hicache_carry.load(host, _slots((4, 20)))
 
+        hicache_carry.settle("loop")
         for capturer in (self.experts, self.indexer):
             buffer = torch.zeros((2 * DEVICE_ROWS, LAYERS, TOPK), dtype=torch.int32)
             buffer[:DEVICE_ROWS] = capturer.host_cache.buffer
@@ -779,6 +787,7 @@ class _Schedule:
     def problems(self):
         """What a reader of the capturers and the carry would get wrong now."""
         found = []
+        self.carry.settle("loop")
         for capturer in (self.test.experts, self.test.indexer):
             name = capturer.host_cache.name
             buffer = capturer.host_cache.buffer
@@ -1148,6 +1157,7 @@ class TestCaptureOutputLifecycle(_CarryTestCase):
         returned.finalize()
 
         hicache_carry.load(host, _slots((200, 216)))
+        hicache_carry.settle("loop")
         self.assertTrue(
             torch.equal(self.experts.host_cache.buffer[_slots((200, 216))], final)
         )

@@ -142,6 +142,7 @@ class TopkCaptureOutput:
         self.topk = fn(self.topk)
 
     def finalize(self):
+        hicache_carry.settle("finalize")
         out_cache_loc, topk = self.out_cache_loc, self.topk
         # Before the id is handed back: slots HiCache loaded since this forward
         # started now hold another request's rows.
@@ -256,6 +257,7 @@ class BaseTopkCapturer:
             .cpu()
             .clone()
         )
+        hicache_carry.settle("get_topk")
         return self.host_cache.buffer[cache_pool_idx]
 
     def on_forward_end(
@@ -293,5 +295,6 @@ class BaseTopkCapturer:
                 host_cache=self.host_cache,
             )
         out_cache_loc_cpu = out_cache_loc.cpu()
+        hicache_carry.settle("on_forward_end")
         self.host_cache.buffer[out_cache_loc_cpu] = rows.cpu()
         return None
