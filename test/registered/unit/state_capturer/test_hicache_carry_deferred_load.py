@@ -1227,6 +1227,20 @@ class TestRefusedLoads(_DeferredLoadTestCase):
                 self.assertEqual((refused.queued, refused.row_loads), (0, 0))
 
 
+class TestQueuedCopies(_DeferredLoadTestCase):
+    def test_a_queued_copy_keeps_the_slots_its_load_was_given(self):
+        """The caller's index tensors can change once load() has returned."""
+
+        def scenario():
+            host, _ = self._carried()
+            host, device = host.clone(), _slots((200, 216))
+            hicache_carry.load(host, device)
+            host.zero_()
+            device.zero_()
+
+        self._same(scenario)
+
+
 class TestDroppedOutputs(_DeferredLoadTestCase):
     """An output D dropped without finalize() while copies are queued.
 
