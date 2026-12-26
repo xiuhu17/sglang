@@ -1310,14 +1310,14 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
 
         in_place = self._run(scenario, defer=False)
         deferred = self._run(scenario, defer=True)
-        if state == "kept_load_into_its_slots":
-            # D never wrote the rows the deferred backup waited for, so neither
-            # run carries them and what each carries instead is not specified:
-            # only that nothing raises and nothing is left queued or recorded,
-            # which the scenario has asserted.
-            self.assertIsNone(in_place[0])
-            self.assertIsNone(deferred[0])
-        else:
+        # Nothing raised; that nothing is left queued or recorded, the scenario
+        # has asserted.
+        self.assertIsNone(in_place[0])
+        self.assertIsNone(deferred[0])
+        if state != "kept_load_into_its_slots":
+            # There D never wrote the rows the deferred backup waited for, so
+            # neither run carries them and what each carries instead is not
+            # specified.
             self.assertEqual(in_place, deferred)
 
     def test_dropped_on_the_scheduler_thread_in_the_middle_of_a_settle(self):
@@ -1375,6 +1375,8 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
             # a stash with no output left in flight at its end copies there.
             # It copied the rows its slots held; D never wrote the final ones.
             self._assert_settled_at_the_end_of_the_stash(copied=0)
+            self.assertEqual(self._waiting_at_the_end_of_the_stash(), (0, 0, 0, 0))
+            self.assertTrue(self._stashed_rows_valid().all())
             hicache_carry.load(self.stashed_host, _slots((232, 248)))
         elif case == "inside_a_stash_after_a_load_in_it":
             with self._stash(self.stashed):
@@ -1384,6 +1386,8 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
             # The load inside the stash keeps it from copying at its end, in
             # place as deferred: its rows stay invalid, and loading them raises.
             self._assert_settled_at_the_end_of_the_stash(copied=16)
+            self.assertEqual(self._waiting_at_the_end_of_the_stash(), (0, 1, 0, 1))
+            self.assertFalse(self._stashed_rows_valid().any())
             with self.assertRaisesRegex(RuntimeError, "never backed up"):
                 hicache_carry.load(self.stashed_host, _slots((248, 264)))
         elif case == "before_a_load_of_the_rows_that_waited_for_it":
@@ -1393,10 +1397,27 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
         hicache_carry.settle("loop")
         self.assertFalse(hicache_carry._queue)
 
+    def _waiting_at_the_end_of_the_stash(self):
+        return (
+            len(hicache_carry._outstanding),
+            len(hicache_carry._waiting),
+            len(hicache_carry._waiters),
+            len(hicache_carry._deferred),
+        )
+
+    def _stashed_rows_valid(self):
+        return torch.stack(
+            [
+                capturer._hicache_carry.valid[self.stashed_host]
+                for capturer in (self.experts, self.indexer)
+            ]
+        )
+
     def _assert_settled_at_the_end_of_the_stash(self, copied):
         if hicache_carry._defer_load:
             counters = hicache_carry._counters
             self.assertFalse(hicache_carry._queue)
+            self.assertFalse(hicache_carry._dropped)
             self.assertEqual(counters.dropped, 1)
             self.assertEqual(
                 counters.sites["dropped"][:3], [1, int(copied > 0), copied]
