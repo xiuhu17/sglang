@@ -1039,6 +1039,47 @@ class TestCaptureOutputLifecycle(_CarryTestCase):
         self._assert_device(_slots((200, 216)), rows)
         self._assert_drained()
 
+    def test_a_stash_whose_outputs_are_all_dropped_inside_it_still_carries_its_rows(
+        self,
+    ):
+        """The stash ends with no output left in flight for its deferred backup to
+        wait for: waiting for none, it would never copy, and a load of those host
+        rows would raise."""
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        rows = _rows(16, seed=27)
+        self._write(slots, rows)
+        outputs = self._output(_slots((300, 316)), _rows(16, seed=28))
+        req, pool = _req(slots)
+
+        with self.assertLogs(hicache_carry.logger, "WARNING"):
+            with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+                hicache_carry.backup(slots, host, HOST_ROWS)
+                del outputs
+                gc.collect()
+
+        hicache_carry.load(host, _slots((200, 216)))
+        self._assert_device(_slots((200, 216)), rows)
+        self._assert_drained()
+        self.assertFalse(hicache_carry._deferred)
+
+    def test_a_stash_whose_outputs_are_all_finalized_inside_it_carries_the_final_rows(
+        self,
+    ):
+        slots, host = _slots((0, 16)), _slots((500, 516))
+        final = _rows(16, seed=29)
+        outputs = self._output(slots, final)
+        req, pool = _req(slots)
+
+        with hicache_carry.deferring_inflight(req, _HICACHE_TREE, lambda: pool):
+            hicache_carry.backup(slots, host, HOST_ROWS)
+            for output in outputs:
+                output.finalize()
+
+        hicache_carry.load(host, _slots((200, 216)))
+        self._assert_device(_slots((200, 216)), final)
+        self._assert_drained()
+        self.assertFalse(hicache_carry._deferred)
+
     def test_the_output_returned_through_the_pipeline_takes_over_the_first_stages_id(
         self,
     ):

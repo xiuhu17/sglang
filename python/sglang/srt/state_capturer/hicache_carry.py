@@ -489,7 +489,11 @@ def deferring_inflight(req, tree_cache, get_req_to_token_pool) -> Iterator[None]
     finally:
         _active = previous
         if deferral_id in _deferred:
-            _wait_for_outstanding(deferral_id)
+            if _outstanding:
+                _wait_for_outstanding(deferral_id)
+            else:
+                # Every output in flight ended inside the block: copy now.
+                _resolve(deferral_id)
 
 
 def on_flush_cache() -> None:
