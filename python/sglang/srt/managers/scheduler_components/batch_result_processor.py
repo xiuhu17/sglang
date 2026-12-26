@@ -48,6 +48,7 @@ from sglang.srt.sampling.sampling_params import (
     get_request_reasoning_end_token_ids,
 )
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
+from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.state_capturer.routed_experts_forcing import (
@@ -229,6 +230,7 @@ class SchedulerBatchResultProcessor:
             req_to_token_pool=self.req_to_token_pool,
             start_len=start_len,
         ).numpy()
+        hicache_carry.log_route_digest(req.rid, req.routed_experts)
 
         expected_rows = max(0, seqlen - 1 - start_len)
         if (

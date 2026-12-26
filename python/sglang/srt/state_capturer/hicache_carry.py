@@ -44,8 +44,10 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import hashlib
 import itertools
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -56,6 +58,8 @@ import torch
 from sglang.srt.environ import envs
 
 if TYPE_CHECKING:
+    import numpy as np
+
     from sglang.srt.state_capturer.base import BaseTopkCapturer
 
 logger = logging.getLogger(__name__)
@@ -90,17 +94,27 @@ _skipping_outputs = 0
 _skipped_slots = 0
 
 
-def _defer_load_from_env() -> bool:
+def _defer_load_from_env() -> str:
     value = envs.SGLANG_HICACHE_CARRY_DEFER_LOAD.get()
-    if value not in ("off", "on"):
+    if value not in ("off", "on", "guard_only", "verify"):
         raise ValueError(
-            f"SGLANG_HICACHE_CARRY_DEFER_LOAD must be 'off' or 'on', got {value!r}"
+            "SGLANG_HICACHE_CARRY_DEFER_LOAD must be 'off', 'on', 'guard_only' or "
+            f"'verify', got {value!r}"
         )
-    return value == "on"
+    return value
 
 
+_switch = _defer_load_from_env()
 # Whether a load queues its row copy for ``settle`` instead of copying in place.
-_defer_load = _defer_load_from_env()
+_defer_load = _switch != "off"
+# The other two values are for checks only. ``guard_only``: the event loop does
+# not settle, so that every queued copy is made by a guard.
+_guard_only = _switch == "guard_only"
+# ``verify``: a load copies in place and queues its copy all the same, and
+# ``settle`` compares the rows where it would have copied them.
+_verify = _switch == "verify"
+# For checks only: log a digest of the routing rows returned for each request.
+_route_digest = envs.SGLANG_HICACHE_CARRY_ROUTE_DIGEST.get()
 # The queued copies, in load order: (capturer, carry, device slots, host slots,
 # rows). ``rows`` is the load's slot count on its last copy and 0 on the others.
 _queue: collections.deque = collections.deque()
@@ -142,6 +156,11 @@ class _Counters:
         # ``loads`` on the last idle line, and when it was logged.
         self.idle_loads = 0
         self.idle_at: Optional[float] = None
+        # ``verify``: rows compared by ``settle``, those that differed, and
+        # those left to a later copy into their slot. One capturer's slot is a row.
+        self.cmp_rows = self.diff_rows = self.skip_rows = 0
+        # Lines logged: the first one tells the interpreter and the threads.
+        self.lines = 0
 
 
 _counters = _Counters()
@@ -352,10 +371,10 @@ def load(host_indices: torch.Tensor, device_indices: torch.Tensor) -> None:
         plans.append((capturer, carry, device, host))
     if plans:
         _row_loads += 1
-    if not _defer_load:
+    if not _defer_load or _verify:
         for capturer, carry, device, host in plans:
             _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
-    elif plans:
+    if _defer_load and plans:
         _enqueue(plans)
     if plans and _outstanding:
         _protect_loaded(plans)
@@ -423,7 +442,12 @@ def settle(site: str) -> None:
             try:
                 while _queue:
                     capturer, carry, device, host, rows = _queue[0]
-                    _copy_rows(carry.store, host, capturer.host_cache.buffer, device)
+                    if _verify:
+                        _compare_rows(capturer, carry, device, host)
+                    else:
+                        _copy_rows(
+                            carry.store, host, capturer.host_cache.buffer, device
+                        )
                     # Only once it is made, so that a failed copy stays queued.
                     _queue.popleft()
                     counters.landed_rows += rows
@@ -438,12 +462,31 @@ def settle(site: str) -> None:
         _settling = False
 
 
+def _compare_rows(capturer, carry, device, host) -> None:
+    """``verify``: count the rows of the first queued copy that the capturer host
+    buffer and the store do not both hold. That copy was made in place, and so
+    were the copies queued after it: a slot one of those wrote holds its rows,
+    and is left to it."""
+    counters = _counters
+    later = [
+        item[2] for item in itertools.islice(_queue, 1, None) if item[0] is capturer
+    ]
+    if later:
+        last = ~torch.isin(device, torch.cat(later))
+        counters.skip_rows += device.numel() - int(last.sum())
+        device, host = device[last], host[last]
+    differs = capturer.host_cache.buffer[device] != carry.store[host]
+    counters.cmp_rows += device.numel()
+    counters.diff_rows += int(differs.flatten(1).any(dim=1).sum())
+
+
 def settle_in_loop(has_batch: bool) -> None:
     """The settle of the overlap event loop, once the iteration has launched its
     forward if it has a batch: the copies run while the GPU does."""
     if not _defer_load:
         return
-    settle("loop")
+    if not _guard_only:
+        settle("loop")
     counters = _counters
     if has_batch or counters.loads == counters.idle_loads:
         return
@@ -484,7 +527,40 @@ def _log_counters(idle: bool, now: float) -> None:
             f"{site}_rows={rows}",
             f"{site}_sec={seconds:.6f}",
         ]
+    if _verify:
+        fields += [
+            f"cmp_rows={counters.cmp_rows}",
+            f"diff_rows={counters.diff_rows}",
+            f"skip_rows={counters.skip_rows}",
+        ]
+    if not counters.lines:
+        names = [
+            "".join(c if c.isalnum() or c in "-_.()" else "_" for c in thread.name)
+            for thread in threading.enumerate()
+        ]
+        fields += [
+            f"py={sys.version_info[0]}.{sys.version_info[1]}",
+            f"threads={len(names)}",
+            f"thread_names={','.join(names)}",
+        ]
     logger.info("HiCache carry deferred loads: %s", " ".join(fields))
+    counters.lines += 1
+
+
+def log_route_digest(rid: str, rows: np.ndarray) -> None:
+    """For checks only: one line with a digest of the routing rows returned for a
+    finished request, to compare between the TP ranks. It reads nothing else."""
+    if not _route_digest:
+        return
+    digest = hashlib.blake2b(repr(rows.shape).encode(), digest_size=8)
+    digest.update(rows.tobytes())
+    logger.info(
+        "HiCache carry route digest: tp_rank=%d rows=%d digest=%s rid=%s",
+        _tp_rank(),
+        rows.shape[0],
+        digest.hexdigest(),
+        rid,
+    )
 
 
 def _protect_loaded(plans: list) -> None:

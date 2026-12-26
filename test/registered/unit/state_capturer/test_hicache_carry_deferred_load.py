@@ -15,6 +15,7 @@ import itertools
 import logging
 import os
 import random
+import runpy
 import sys
 import textwrap
 import threading
@@ -23,10 +24,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import numpy as np
 import test_hicache_carry as carry_tests
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.scheduler_components import batch_result_processor
 from sglang.srt.state_capturer import hicache_carry
 from sglang.srt.state_capturer.base import BaseTopkCapturer, TopkCaptureOutput
 from sglang.srt.state_capturer.routed_experts_forcing import RoutedExpertsForcing
@@ -49,10 +52,14 @@ _HEADROOM = "sglang.srt.mem_cache.host_memory.host_memory_headroom_bytes"
 
 @contextlib.contextmanager
 def _carry_state(defer):
-    """The carry as in a new process, with its loads deferred or copied in place."""
+    """The carry as in a new process, with its loads copied in place (False) or
+    deferred (True), or as with one of the two values of the switch that are for
+    checks only ("guard_only", "verify")."""
     with contextlib.ExitStack() as stack:
         for name, value in (
-            ("_defer_load", defer),
+            ("_defer_load", bool(defer)),
+            ("_guard_only", defer == "guard_only"),
+            ("_verify", defer == "verify"),
             ("_counters", hicache_carry._Counters()),
             ("_scheduler_thread", None),
             ("_loads", 0),
@@ -203,11 +210,24 @@ def _snapshot(capturers):
 class _DeferredLoads:
     """Mixed into a test case: it runs with its loads deferred."""
 
+    DEFER = True
+
     def setUp(self):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
-        stack.enter_context(_carry_state(defer=True))
+        stack.enter_context(_carry_state(defer=self.DEFER))
         super().setUp()
+
+
+class _VerifiedLoads(_DeferredLoads):
+    """Mixed into a test case: it runs with its loads copied in place and
+    compared by ``settle``, which finds every row as the load left it."""
+
+    DEFER = "verify"
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(lambda: self.assertEqual(hicache_carry._counters.diff_rows, 0))
 
 
 class _DeferredLoadTestCase(carry_tests._CarryTestCase):
@@ -226,13 +246,19 @@ class _DeferredLoadTestCase(carry_tests._CarryTestCase):
                 read = scenario()
             except (RuntimeError, ValueError) as error:
                 read = ("raised", type(error).__name__, str(error))
-            return read, _snapshot(capturers)
+            kept = _snapshot(capturers)
+            if defer == "verify":
+                # Every settle found the rows as the loads left them.
+                self.assertEqual(hicache_carry._counters.diff_rows, 0)
+            return read, kept
 
     def _same(self, scenario):
-        """Run ``scenario`` with its loads copied in place, then deferred: it
-        reads the same and the carry keeps the same."""
+        """Run ``scenario`` with its loads copied in place, then deferred, and
+        then as with each value of the switch that is for checks only: it reads
+        the same and the carry keeps the same."""
         in_place = self._run(scenario, defer=False)
-        self.assertEqual(in_place, self._run(scenario, defer=True))
+        for defer in (True, "guard_only", "verify"):
+            self.assertEqual(in_place, self._run(scenario, defer=defer), defer)
         return in_place
 
     def _carried(self, device=(100, 116), host=(600, 616), seed=1):
@@ -296,19 +322,21 @@ class _DeferredLoadTestCase(carry_tests._CarryTestCase):
         return hashlib.sha256(rows.tobytes()).hexdigest()[:16]
 
 
-def _existing_tests_with_deferred_loads():
+def _existing_tests(mixin, suffix):
     for name, case in vars(carry_tests).items():
         if (
             name.startswith("Test")
             and isinstance(case, type)
             and issubclass(case, unittest.TestCase)
         ):
-            name += "WithDeferredLoads"
-            yield name, type(name, (_DeferredLoads, case), {"__module__": __name__})
+            name += suffix
+            yield name, type(name, (mixin, case), {"__module__": __name__})
 
 
-# Every test of test_hicache_carry again, with its loads deferred.
-globals().update(_existing_tests_with_deferred_loads())
+# Every test of test_hicache_carry again, with its loads deferred, and once more
+# with them copied in place and compared.
+globals().update(_existing_tests(_DeferredLoads, "WithDeferredLoads"))
+globals().update(_existing_tests(_VerifiedLoads, "WithVerifiedLoads"))
 
 
 class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
@@ -339,7 +367,9 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
         kept at the end of each part of the run."""
         trace, rng = [], random.Random(1000 + seed)
         copy_rows, load = hicache_carry._copy_rows, hicache_carry.load
+        enqueue = hicache_carry._enqueue
         loaded = []
+        self.enqueued = 0
 
         def recorded_copy(source, source_indices, target, target_indices):
             names = {
@@ -351,7 +381,7 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
                 if name is None:
                     # A store is only written with no copy queued,
                     self.assertFalse(hicache_carry._queue)
-                else:
+                elif not hicache_carry._verify:
                     # and a load's rows are only copied by a settle.
                     self.assertTrue(hicache_carry._settling)
             trace.append(
@@ -368,6 +398,11 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
         def recorded_load(host_indices, device_indices):
             loaded.append(device_indices)
             load(host_indices, device_indices)
+
+        def recorded_enqueue(plans):
+            # One capturer's slot is a row.
+            self.enqueued += sum(device.numel() for _, _, device, _ in plans)
+            enqueue(plans)
 
         def slots():
             """Mostly the slots loaded last: their copy can still be queued."""
@@ -473,6 +508,7 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
         with (
             mock.patch.object(hicache_carry, "_copy_rows", recorded_copy),
             mock.patch.object(hicache_carry, "load", recorded_load),
+            mock.patch.object(hicache_carry, "_enqueue", recorded_enqueue),
         ):
             for part in range(self.PARTS):
                 self.experts = _capturer("routed_experts")
@@ -506,32 +542,50 @@ class TestRandomSchedulesWithReaders(_DeferredLoadTestCase):
         self.queued = 0
         self.stashes, self.inside = collections.Counter(), collections.Counter()
         sites = collections.Counter()
+        compared = skipped = 0
         for seed in range(6):
             traces = []
-            for defer in (False, True):
+            for defer in (False, True, "verify"):
                 with (
                     _carry_state(defer),
                     mock.patch.object(hicache_carry.logger, "warning"),
                 ):
                     traces.append(self._trace(seed))
-                    for site, stats in hicache_carry._counters.sites.items():
-                        sites[site] += stats[1]
+                    counters = hicache_carry._counters
+                    if defer == "verify":
+                        # Every settle found the rows as the loads left them.
+                        self.assertEqual(counters.diff_rows, 0, seed)
+                        # Every row queued was compared, or left to a later
+                        # copy into its slot.
+                        self.assertEqual(
+                            counters.cmp_rows + counters.skip_rows, self.enqueued, seed
+                        )
+                        compared += counters.cmp_rows
+                        skipped += counters.skip_rows
+                    else:
+                        for site, stats in counters.sites.items():
+                            sites[site] += stats[1]
             # A deferred load's copies are made at the next settle, and an
             # output dropped is released there, so those copies move past the
             # events that settle nothing, the load itself among them. The copies
             # are compared in their own order, and so is everything else.
             for copies in (True, False):
-                in_place, deferred = (
+                in_place, *others = (
                     [entry for entry in trace if (entry[0] == "copy") == copies]
                     for trace in traces
                 )
-                for index, (expected, got) in enumerate(zip(in_place, deferred)):
-                    self.assertEqual(expected, got, (seed, copies, index))
-                self.assertEqual(len(in_place), len(deferred), (seed, copies))
+                for defer, other in zip((True, "verify"), others):
+                    for index, (expected, got) in enumerate(zip(in_place, other)):
+                        self.assertEqual(expected, got, (seed, defer, copies, index))
+                    self.assertEqual(len(in_place), len(other), (seed, defer, copies))
         # Loads piled up unread, and every kind of guard found copies to make.
         self.assertGreaterEqual(self.queued, 6)
         for site in hicache_carry._SITES:
             self.assertGreater(sites[site], 0, site)
+        # Rows were compared, but not those of a slot that was loaded again
+        # before the settle: it holds the rows of its last load.
+        self.assertGreater(compared, 0)
+        self.assertGreater(skipped, 0)
         # Stashes ended in every way, with every kind of event inside them: a
         # load of their host rows is refused when their backup waits or is
         # never to be copied, and loads them when it was copied.
@@ -612,12 +666,13 @@ _ROW_ACCESSES = {
         "state_capturer/hicache_carry.py",
         "_resolve",
     ): "_hicache_carry buffer buffer host_cache host_cache store",
-    # or are the copy itself, in place or queued,
+    # or are the copy itself, in place or queued, or the comparison in its place,
     (
         "state_capturer/hicache_carry.py",
         "load",
     ): "buffer buffer host_cache host_cache store store",
     ("state_capturer/hicache_carry.py", "settle"): "buffer host_cache store",
+    ("state_capturer/hicache_carry.py", "_compare_rows"): "buffer host_cache store",
     # or read a store, which no queued copy writes.
     (
         "state_capturer/hicache_carry.py",
@@ -1260,7 +1315,7 @@ class TestQueuedCopies(_DeferredLoadTestCase):
 
         with mock.patch.object(hicache_carry, "_log_counters", side_effect=OSError):
             self._same(scenario)
-        self.assertEqual(raised, [False, True])
+        self.assertEqual(raised, [False, True, True, True])
 
 
 class TestDroppedOutputs(_DeferredLoadTestCase):
@@ -1570,6 +1625,34 @@ class TestCounters(_DeferredLoads, _DeferredLoadTestCase):
         )
         self.assertGreater(float(last["backup_sec"]), 0)
 
+    def test_the_first_line_tells_the_interpreter_and_the_threads(self):
+        done = threading.Event()
+        thread = threading.Thread(target=done.wait, name="a worker=1, idle")
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(done.set)
+        with (
+            mock.patch.object(hicache_carry.logger, "info", side_effect=OSError),
+            self.assertRaises(OSError),
+        ):
+            hicache_carry.load(self.host[:4], _slots((200, 204)))
+        with _counter_lines() as lines:
+            # The line that failed to log is not the first one.
+            hicache_carry.load(self.host[:4], _slots((204, 208)))
+            hicache_carry.load(self.host[:4], _slots((208, 212)))
+            hicache_carry.load(self.host[:4], _slots((212, 216)))
+
+        first, second = lines
+        self.assertEqual((first["loads"], second["loads"]), ("2", "4"))
+        self.assertEqual(list(first)[len(second) :], ["py", "threads", "thread_names"])
+        self.assertEqual(list(first)[: len(second)], list(second))
+        self.assertEqual(first["py"], "%d.%d" % sys.version_info[:2])
+        names = first["thread_names"].split(",")
+        self.assertEqual(int(first["threads"]), len(names))
+        # A name is one field of the line and one item of the list.
+        self.assertIn("a_worker_1__idle", names)
+        self.assertIn(threading.current_thread().name, names)
+
     def test_a_load_that_queues_nothing_is_not_counted(self):
         with _counter_lines() as lines:
             with self.assertRaises(RuntimeError):
@@ -1675,6 +1758,413 @@ class TestCounters(_DeferredLoads, _DeferredLoadTestCase):
         self.assertFalse(hicache_carry._dropped)
 
 
+class TestGuardOnly(_DeferredLoads, _DeferredLoadTestCase):
+    """For checks only: the event loop makes no copy, so that every queued copy
+    is made by the guard of what reads or writes its rows."""
+
+    DEFER = "guard_only"
+
+    def test_the_loop_makes_no_copy_and_a_guard_makes_them_all(self):
+        host, rows = self._carried()
+        slots = _slots((200, 216))
+        counters = hicache_carry._counters
+        # What the test did itself to back the rows up.
+        sites = {site: list(stats) for site, stats in counters.sites.items()}
+        with _counter_lines() as lines:
+            hicache_carry.load(host, slots)
+            hicache_carry.settle_in_loop(True)
+            hicache_carry.settle_in_loop(False)
+
+            # The loop is not counted as a settle, and logs its idle line.
+            self.assertEqual(len(hicache_carry._queue), 2)
+            self.assertEqual(counters.sites, sites)
+            self.assertEqual(counters.landed_rows, 0)
+            self.assertFalse(self.experts.host_cache.buffer[slots].any())
+            self.assertEqual(
+                [(line["idle"], line["pending_rows"]) for line in lines],
+                [("0", "16"), ("1", "16")],
+            )
+            self.assertEqual(int(lines[-1]["loop_enter"]), sites["loop"][0])
+
+            self.assertTrue(torch.equal(self._get_topk(slots), rows))
+
+        self.assertFalse(hicache_carry._queue)
+        self.assertEqual(counters.sites["get_topk"][:3], [1, 1, 16])
+        del counters.sites["get_topk"], sites["get_topk"]
+        self.assertEqual(counters.sites, sites)
+        self.assertEqual(counters.landed_rows, 16)
+
+    def test_the_loop_does_not_release_a_dropped_output_either(self):
+        host, _ = self._carried()
+        output = TopkCaptureOutput(
+            out_cache_loc=_slots((300, 316)),
+            topk=_rows(16, seed=4),
+            host_cache=self.experts.host_cache,
+        )
+        hicache_carry.load(host, _slots((200, 216)))
+        with self.assertLogs(hicache_carry.logger, "WARNING"):
+            del output
+            gc.collect()
+
+        hicache_carry.settle_in_loop(False)
+        self.assertEqual(len(hicache_carry._dropped), 1)
+        self.assertEqual(len(hicache_carry._outstanding), 1)
+        # The next load does, as with ``on``.
+        hicache_carry.load(host, _slots((216, 232)))
+        self.assertFalse(hicache_carry._dropped)
+        self.assertFalse(hicache_carry._outstanding)
+        self.assertEqual(hicache_carry._counters.sites["dropped"][:3], [1, 1, 16])
+
+    def test_what_is_read_without_a_guard_is_not_what_a_load_in_place_leaves(self):
+        """The loop is the only settle between the load and this read."""
+
+        def scenario():
+            host, _ = self._carried()
+            slots = _slots((200, 216))
+            hicache_carry.load(host, slots)
+            hicache_carry.settle_in_loop(True)
+            return _digest(self.experts.host_cache.buffer[slots])
+
+        in_place = self._run(scenario, defer=False)
+        self.assertEqual(in_place, self._run(scenario, defer=True))
+        read, kept = self._run(scenario, defer="guard_only")
+        self.assertNotEqual(read, in_place[0])
+        self.assertEqual(kept, in_place[1])
+
+
+class TestVerify(_DeferredLoads, _DeferredLoadTestCase):
+    """For checks only: a load copies its rows in place and queues its copies
+    all the same, and ``settle`` compares the rows where it would copy them."""
+
+    DEFER = "verify"
+
+    def setUp(self):
+        super().setUp()
+        self.host, self.rows = self._carried()
+        self.other, self.other_rows = self._carried(
+            device=(116, 132), host=(616, 632), seed=2
+        )
+        self.slots = _slots((200, 216))
+
+    def _counted(self):
+        """The rows compared, those that differed, and those left to a later
+        copy into their slot."""
+        counters = hicache_carry._counters
+        return counters.cmp_rows, counters.diff_rows, counters.skip_rows
+
+    def _settled(self):
+        hicache_carry.settle("loop")
+        self.assertFalse(hicache_carry._queue)
+        return self._counted()
+
+    # Loads of 16 slots for two capturers, and writes past the guards of every
+    # row of the first capturer: what one settle counts.
+
+    def test_a_load_left_as_it_is(self):
+        hicache_carry.load(self.host, self.slots)
+        self.assertEqual(self._settled(), (32, 0, 0))
+
+    def test_a_load_then_a_write_of_its_slots(self):
+        hicache_carry.load(self.host, self.slots)
+        self.experts.host_cache.buffer[self.slots] += 1
+        self.assertEqual(self._settled(), (32, 16, 0))
+
+    def test_a_load_then_a_write_of_its_rows_in_the_store(self):
+        hicache_carry.load(self.host, self.slots)
+        self.experts._hicache_carry.store[self.host] += 1
+        self.assertEqual(self._settled(), (32, 16, 0))
+
+    def test_two_loads_into_the_same_slots_then_a_write_of_them(self):
+        hicache_carry.load(self.host, self.slots)
+        hicache_carry.load(self.other, self.slots)
+        self.experts.host_cache.buffer[self.slots] += 1
+        self.assertEqual(self._settled(), (32, 16, 32))
+
+    def test_two_loads_into_the_same_slots_with_a_write_of_them_between(self):
+        """Not counted: the second load replaces the rows written, as its
+        queued copy does with ``on``."""
+        hicache_carry.load(self.host, self.slots)
+        self.experts.host_cache.buffer[self.slots] += 1
+        hicache_carry.load(self.other, self.slots)
+        self.assertEqual(self._settled(), (32, 0, 32))
+        self._assert_device(self.slots, self.other_rows)
+
+    def test_a_second_load_into_half_the_slots_of_the_first(self):
+        hicache_carry.load(self.host, self.slots)
+        hicache_carry.load(self.other, _slots((208, 224)))
+        self.assertEqual(self._settled(), (48, 0, 16))
+
+    def test_a_load_copies_in_place_and_the_settle_compares(self):
+        counters = hicache_carry._counters
+        hicache_carry.load(self.host, self.slots)
+        # Read as they are, with no settle.
+        for capturer in (self.experts, self.indexer):
+            self.assertTrue(
+                torch.equal(capturer.host_cache.buffer[self.slots], self.rows)
+            )
+        self.assertEqual(len(hicache_carry._queue), 2)
+        self.assertEqual((counters.loads, counters.rows, counters.items), (1, 16, 2))
+        self.assertEqual(self._counted(), (0, 0, 0))
+
+        loop = counters.sites["loop"][0]
+        with mock.patch.object(hicache_carry, "_copy_rows") as copy_rows:
+            hicache_carry.settle_in_loop(True)
+
+        # Counted where ``on`` copies them: once for each capturer.
+        copy_rows.assert_not_called()
+        self.assertFalse(hicache_carry._queue)
+        self.assertEqual(counters.sites["loop"][:3], [loop + 1, 1, 16])
+        self.assertEqual(counters.landed_rows, 16)
+        self.assertEqual(self._counted(), (32, 0, 0))
+
+    def test_a_guard_compares_as_the_loop_does(self):
+        hicache_carry.load(self.host, self.slots)
+        self.assertTrue(torch.equal(self._get_topk(self.slots), self.rows))
+        self.assertEqual(hicache_carry._counters.sites["get_topk"][:3], [1, 1, 16])
+        self.assertEqual(self._counted(), (32, 0, 0))
+
+    def test_a_row_written_past_the_guards_is_counted(self):
+        hicache_carry.load(self.host, self.slots)
+        # Neither write makes the queued copies first.
+        self.experts.host_cache.buffer[self.slots[:3], 1, 2] += 1
+        self.indexer._hicache_carry.store[self.host[14:], 0, 0] += 1
+        written = _digest(self.experts.host_cache.buffer)
+
+        hicache_carry.settle("loop")
+
+        self.assertEqual(self._counted(), (32, 5, 0))
+        # The rows are only compared: they stay as they were written.
+        self.assertEqual(_digest(self.experts.host_cache.buffer), written)
+        # Nothing is compared twice.
+        hicache_carry.settle("loop")
+        self.assertEqual(self._counted(), (32, 5, 0))
+
+    def test_a_slot_loaded_again_is_compared_with_its_last_load(self):
+        """With ``on`` the settle leaves in a slot the rows of the last load
+        queued for it, and so does a load in place."""
+        other, other_rows = self.other, self.other_rows
+        self.assertFalse(torch.equal(self.rows[8:], other_rows[:8]))
+        hicache_carry.load(self.host, self.slots)
+        # Past the guards, and replaced by the next load as it is with ``on``.
+        self.experts.host_cache.buffer[self.slots[8:]] += 1
+        hicache_carry.load(other[:8], self.slots[8:])
+        hicache_carry.settle("loop")
+
+        self._assert_device(self.slots[:8], self.rows[:8])
+        self._assert_device(self.slots[8:], other_rows[:8])
+        # 8 slots of the first load and 8 of the second, for each capturer.
+        self.assertEqual(self._counted(), (32, 0, 16))
+
+        # The slots of one capturer are not the slots of the other.
+        hicache_carry._capturers.return_value = [self.experts]
+        hicache_carry.load(self.host, self.slots)
+        hicache_carry._capturers.return_value = [self.indexer]
+        hicache_carry.load(other, self.slots)
+        hicache_carry.settle("loop")
+        self.assertEqual(self._counted(), (64, 0, 16))
+
+        # A write after the last load of a slot is counted.
+        hicache_carry._capturers.return_value = [self.experts, self.indexer]
+        hicache_carry.load(self.host, self.slots)
+        hicache_carry.load(other[:8], self.slots[8:])
+        self.experts.host_cache.buffer[self.slots[6:10]] += 1
+        hicache_carry.settle("loop")
+        self.assertEqual(self._counted(), (96, 4, 32))
+
+    def test_a_line_tells_the_rows_compared_those_that_differed_and_the_rest(self):
+        with _counter_lines() as lines:
+            hicache_carry.load(self.host, self.slots)
+            hicache_carry.load(self.other[:8], self.slots[8:])
+            self.experts.host_cache.buffer[self.slots[0]] += 1
+            hicache_carry.settle_in_loop(False)
+
+        first, _, idle = lines
+        counted = ["cmp_rows", "diff_rows", "skip_rows"]
+        self.assertEqual([first[name] for name in counted], ["0", "0", "0"])
+        self.assertEqual([idle[name] for name in counted], ["32", "1", "16"])
+        self.assertEqual(list(idle)[-4:], [hicache_carry._SITES[-1] + "_sec", *counted])
+        self.assertEqual(list(first)[-6:], [*counted, "py", "threads", "thread_names"])
+
+    def test_a_stash_does_not_copy_at_its_end_with_a_copy_queued(self):
+        """As with ``on``: its backup, the end of its outputs, then a copy put
+        in the queue with no load, as nothing but a test can."""
+        stashed = _slots((300, 316))
+        outputs = self._output(stashed, _rows(16, seed=3))
+        with self.assertRaisesRegex(
+            RuntimeError, "with 1 load row copies still queued"
+        ):
+            with self._stash(stashed):
+                hicache_carry.backup(stashed, _slots((700, 716)), HOST_ROWS)
+                for output in outputs:
+                    output.finalize()
+                hicache_carry._queue.append(
+                    (
+                        self.experts,
+                        self.experts._hicache_carry,
+                        self.slots,
+                        self.host,
+                        16,
+                    )
+                )
+
+
+class TestRouteDigest(_DeferredLoadTestCase):
+    """For checks only: one line for each finished request with a digest of the
+    routing rows returned for it, to compare between the TP ranks."""
+
+    ROWS = np.arange(40, dtype=np.int32).reshape(5, 2, 4)
+
+    @contextlib.contextmanager
+    def _lines(self, on=True):
+        lines = []
+        with (
+            mock.patch.object(hicache_carry, "_route_digest", on),
+            mock.patch.object(hicache_carry, "_tp_rank", lambda: 3),
+            mock.patch.object(hicache_carry.logger, "info") as info,
+        ):
+            yield lines
+        lines += [call.args[0] % call.args[1:] for call in info.call_args_list]
+
+    def _digest_of(self, rows):
+        with self._lines() as lines:
+            hicache_carry.log_route_digest("a", rows)
+        (line,) = lines
+        return line.split()[-2]
+
+    def test_nothing_is_logged_or_read_unless_it_is_switched_on(self):
+        with self._lines(on=False) as lines:
+            # Not even the shape of the rows.
+            hicache_carry.log_route_digest("a", object())
+        self.assertEqual(lines, [])
+
+    def test_a_line_tells_the_rank_the_rows_their_digest_and_the_request(self):
+        rows, kept = self.ROWS.copy(), self.ROWS.copy()
+        with self._lines() as lines:
+            self.assertIsNone(hicache_carry.log_route_digest("a request", rows))
+
+        digest = hashlib.blake2b(b"(5, 2, 4)" + kept.tobytes(), digest_size=8)
+        self.assertEqual(
+            lines,
+            [
+                "HiCache carry route digest: tp_rank=3 rows=5 "
+                f"digest={digest.hexdigest()} rid=a request"
+            ],
+        )
+        self.assertEqual(len(digest.hexdigest()), 16)
+        self.assertEqual(rows.tobytes(), kept.tobytes())
+
+    def test_the_digest_tells_the_shape_and_every_byte(self):
+        rows = self.ROWS
+        changed = rows.copy()
+        changed[4, 1, 3] += 1
+        digests = [
+            self._digest_of(rows)
+            for rows in (
+                rows,
+                changed,
+                rows.reshape(10, 1, 4),
+                rows.reshape(5, 4, 2),
+                rows[:0],
+                rows[:, :0],
+            )
+        ]
+        self.assertEqual(len(set(digests)), len(digests))
+        # The rows as they are indexed, whatever the memory they are in.
+        self.assertFalse(rows[::2].flags.c_contiguous)
+        self.assertEqual(self._digest_of(rows[::2]), self._digest_of(rows[::2].copy()))
+
+    def test_it_is_logged_right_after_the_rows_of_a_finished_request_are_read(self):
+        file = "managers/scheduler_components/batch_result_processor.py"
+        function = "_maybe_collect_routed_experts"
+        (collect,) = (
+            node
+            for node in ast.walk(ast.parse((_SRT / file).read_text()))
+            if isinstance(node, ast.FunctionDef) and node.name == function
+        )
+        (at,) = (
+            index
+            for index, statement in enumerate(collect.body)
+            if "get_topk" in ast.unparse(statement)
+        )
+        self.assertRegex(
+            ast.unparse(collect.body[at]),
+            r"^req\.routed_experts = capturer\.get_topk\(.*\)\.numpy\(\)$",
+        )
+        self.assertEqual(
+            ast.unparse(collect.body[at + 1]),
+            "hicache_carry.log_route_digest(req.rid, req.routed_experts)",
+        )
+        # It is the only call in the engine.
+        self.assertEqual(
+            [
+                (file, function)
+                for file, source in _engine_sources("log_route_digest")
+                for function, name, _ in _Scan(source).calls
+                if name == "log_route_digest"
+            ],
+            [(file, "SchedulerBatchResultProcessor." + function)],
+        )
+
+    def test_a_finished_request_gets_the_rows_it_gets_without_it(self):
+        slots, rows = _slots((40, 56)), _rows(16, seed=5)
+        self._write(slots, rows)
+        capturer = SimpleNamespace(
+            has_host_cache=True, host_cache=self.experts.host_cache
+        )
+        capturer.get_topk = lambda **kwargs: BaseTopkCapturer.get_topk(
+            capturer, **kwargs
+        )
+        processor = SimpleNamespace(
+            req_to_token_pool=SimpleNamespace(req_to_token=slots.reshape(1, -1))
+        )
+        collect = batch_result_processor.SchedulerBatchResultProcessor
+        returned = {}
+        for on in (False, True):
+            req = SimpleNamespace(
+                rid="a request",
+                return_routed_experts=True,
+                routed_experts_start_len=0,
+                origin_input_ids=[0] * 9,
+                output_ids_through_stop=[0] * 8,
+                kv=SimpleNamespace(req_pool_idx=0),
+                routed_experts=None,
+                finished_reason=None,
+            )
+            with (
+                mock.patch.object(
+                    batch_result_processor,
+                    "get_global_experts_capturer",
+                    return_value=capturer,
+                ),
+                mock.patch.object(
+                    batch_result_processor,
+                    "get_global_routed_experts_forcing",
+                    return_value=None,
+                ),
+                mock.patch.object(batch_result_processor.logger, "warning") as warning,
+                self._lines(on) as lines,
+            ):
+                collect._maybe_collect_routed_experts(processor, req)
+            warning.assert_not_called()
+            returned[on] = req.routed_experts, lines
+
+        without, lines = returned[False]
+        self.assertEqual(lines, [])
+        self.assertEqual((without.dtype, without.shape), (np.int32, (16, 3, 4)))
+        self.assertEqual(without.tobytes(), rows.numpy().tobytes())
+        with_it, lines = returned[True]
+        self.assertEqual((with_it.dtype, with_it.shape), (without.dtype, without.shape))
+        self.assertEqual(with_it.tobytes(), without.tobytes())
+        digest = hashlib.blake2b(b"(16, 3, 4)" + without.tobytes(), digest_size=8)
+        self.assertEqual(
+            lines,
+            [
+                "HiCache carry route digest: tp_rank=3 rows=16 "
+                f"digest={digest.hexdigest()} rid=a request"
+            ],
+        )
+
+
 class TestLoadsInPlace(_DeferredLoadTestCase):
     def test_nothing_is_queued_counted_or_logged(self):
         with _carry_state(defer=False), _counter_lines() as lines:
@@ -1694,20 +2184,57 @@ class TestLoadsInPlace(_DeferredLoadTestCase):
 
 
 class TestSwitch(CustomTestCase):
-    def test_only_off_and_on_are_accepted(self):
+    def _read(self, defer_load=None, route_digest=None):
+        """What a new process reads from its environment: the module run again
+        with the two switches as given, unset when None."""
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ))
+            for switch, value in (
+                (envs.SGLANG_HICACHE_CARRY_DEFER_LOAD, defer_load),
+                (envs.SGLANG_HICACHE_CARRY_ROUTE_DIGEST, route_digest),
+            ):
+                os.environ.pop(switch.name, None)
+                if value is not None:
+                    stack.enter_context(switch.override(value))
+            read = runpy.run_path(hicache_carry.__file__)
+        return (
+            read["_defer_load"],
+            read["_guard_only"],
+            read["_verify"],
+            read["_route_digest"],
+        )
+
+    def test_only_off_on_and_the_two_values_for_checks_are_accepted(self):
         switch = envs.SGLANG_HICACHE_CARRY_DEFER_LOAD
-        with mock.patch.dict(os.environ):
-            os.environ.pop(switch.name, None)
-            self.assertIs(hicache_carry._defer_load_from_env(), False)
-        for value, deferred in (("off", False), ("on", True)):
+        self.assertEqual(self._read(), (False, False, False, False))
+        for value, read in (
+            ("off", (False, False, False)),
+            ("on", (True, False, False)),
+            ("guard_only", (True, True, False)),
+            ("verify", (True, False, True)),
+        ):
             with switch.override(value):
-                self.assertIs(hicache_carry._defer_load_from_env(), deferred)
-        for value in ("guard_only", "verify", "ON", "true", "1", ""):
+                self.assertEqual(hicache_carry._defer_load_from_env(), value)
+            self.assertEqual(self._read(value), (*read, False))
+        for value in ("ON", "true", "1", "", "guard-only", "verify ", "off,on"):
             with (
                 switch.override(value),
                 self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_CARRY_DEFER_LOAD"),
             ):
                 hicache_carry._defer_load_from_env()
+            # The process does not start.
+            with self.assertRaisesRegex(ValueError, "SGLANG_HICACHE_CARRY_DEFER_LOAD"):
+                self._read(value)
+
+    def test_the_route_digest_has_a_switch_of_its_own(self):
+        for value, read in (
+            (None, (False, False, False)),
+            ("off", (False, False, False)),
+            ("on", (True, False, False)),
+            ("guard_only", (True, True, False)),
+        ):
+            for digest in (False, True):
+                self.assertEqual(self._read(value, digest), (*read, digest))
 
 
 if __name__ == "__main__":

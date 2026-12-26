@@ -926,9 +926,13 @@ class Envs:
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
     # off: a HiCache load-back copies its captured routing rows in place; on: it
-    # queues the copy until the overlap loop has launched the forward. Any other
+    # queues the copy until the overlap loop has launched the forward. For checks
+    # only: guard_only queues it until the rows are next read or written; verify
+    # copies in place and compares the rows where on would copy them. Any other
     # value fails at startup.
     SGLANG_HICACHE_CARRY_DEFER_LOAD = EnvStr("off")
+    # For checks only: log a digest of the routing rows returned for each request.
+    SGLANG_HICACHE_CARRY_ROUTE_DIGEST = EnvBool(False)
     # gfx950: override --hicache-ratio for Mamba states in ratio mode; a cached KV
     # prefix cannot be reused after its host state is evicted.
     SGLANG_HICACHE_MAMBA_HOST_RATIO = EnvFloat(None)
