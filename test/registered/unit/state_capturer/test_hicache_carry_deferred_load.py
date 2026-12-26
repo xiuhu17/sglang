@@ -1371,9 +1371,9 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
             with self._stash(self.stashed):
                 hicache_carry.backup(self.stashed, self.stashed_host, HOST_ROWS)
                 drop()
-            # The stash copied at its end, with D released by then: as since
-            # a stash with no output left in flight at its end copies there.
-            # It copied the rows its slots held; D never wrote the final ones.
+            # The stash copied at its end, with D released by then. It copied
+            # the rows its slots held then, and D wrote none: this is what the
+            # carry does today, not a claim that these are the right rows.
             self._assert_settled_at_the_end_of_the_stash(copied=0)
             self.assertEqual(self._waiting_at_the_end_of_the_stash(), (0, 0, 0, 0))
             self.assertTrue(self._stashed_rows_valid().all())
@@ -1385,6 +1385,7 @@ class TestDroppedOutputs(_DeferredLoadTestCase):
                 drop()
             # The load inside the stash keeps it from copying at its end, in
             # place as deferred: its rows stay invalid, and loading them raises.
+            # This is what the carry does today, not a claim that it should.
             self._assert_settled_at_the_end_of_the_stash(copied=16)
             self.assertEqual(self._waiting_at_the_end_of_the_stash(), (0, 1, 0, 1))
             self.assertFalse(self._stashed_rows_valid().any())
